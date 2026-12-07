@@ -100,8 +100,8 @@ const PRODUCTS_INPUT: ProductInput[] = [
     sold: 12,
     stock: 6,
     plans: [
-      { label: '14 Days', price: 7 },
-      { label: '28 Days', price: 11 },
+      { label: '14 Days', price: 8 },
+      { label: '28 Days', price: 12 },
       { label: 'Lifetime', price: 16 },
     ],
     features: [
@@ -127,9 +127,9 @@ const PRODUCTS_INPUT: ProductInput[] = [
     sold: 8,
     stock: 4,
     plans: [
-      { label: '7 Days', price: 6 },
-      { label: '14 Days', price: 10 },
-      { label: '28 Days', price: 15 },
+      { label: '7 Days', price: 7 },
+      { label: '14 Days', price: 11 },
+      { label: '28 Days', price: 16 },
       { label: 'Lifetime', price: 20 },
     ],
     features: [
