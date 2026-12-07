@@ -31,8 +31,8 @@ export function Contact({ onCopied }: Props) {
       <a href={DISCORD_URL} target="_blank" rel="noopener noreferrer" className="btn btn-primary mt-6">
         Open Discord
       </a>
-      <div className="mt-7 max-w-md border-t border-line">
-        <div className="flex items-center justify-between gap-4 border-b border-line py-3.5">
+      <div className="panel mt-7 max-w-md overflow-hidden">
+        <div className="flex items-center justify-between gap-4 border-b border-line px-4 py-3.5">
           <div>
             <p className="text-[11px] tracking-wide text-muted uppercase">Username</p>
             <p className="mt-1 text-[14px] text-ink">{DISCORD_USERNAME}</p>
@@ -45,7 +45,7 @@ export function Contact({ onCopied }: Props) {
             Copy
           </button>
         </div>
-        <div className="flex items-center justify-between gap-4 border-b border-line py-3.5">
+        <div className="flex items-center justify-between gap-4 border-b border-line px-4 py-3.5">
           <div>
             <p className="text-[11px] tracking-wide text-muted uppercase">Discord ID</p>
             <p className="mt-1 font-mono text-[13px] text-ink">{DISCORD_ID}</p>

@@ -20,10 +20,10 @@ export function Payment() {
             key={method.name}
             className={
               method.recommended
-                ? 'inline-flex items-center gap-2 border border-accent bg-accent/10 px-2.5 py-1.5 text-[13px] text-accent'
+                ? 'inline-flex items-center gap-2 rounded-lg border border-accent bg-accent/10 px-2.5 py-1.5 text-[13px] text-accent'
                 : method.muted
-                  ? 'border border-line px-2.5 py-1.5 text-[13px] text-muted/70'
-                  : 'border border-line px-2.5 py-1.5 text-[13px] text-ink'
+                  ? 'rounded-lg border border-line px-2.5 py-1.5 text-[13px] text-muted/70'
+                  : 'rounded-lg border border-line px-2.5 py-1.5 text-[13px] text-ink'
             }
           >
             {method.name}

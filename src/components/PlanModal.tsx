@@ -47,7 +47,7 @@ export function PlanModal({ product, onClose, onCopied }: Props) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="plan-modal-title"
-        className="w-full max-w-md border border-line bg-bg shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
+        className="w-full max-w-md overflow-hidden rounded-2xl border border-line bg-bg shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
         onClick={(event) => event.stopPropagation()}
       >
         {product.images.length > 0 && (

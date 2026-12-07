@@ -4,10 +4,12 @@
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
   --color-ink: #eceae4;
   --color-muted: #8a8680;
-  --color-bg: #0f0f0e;
-  --color-panel: #161514;
-  --color-line: #2a2926;
+  --color-bg: #0c0c0b;
+  --color-panel: #141312;
+  --color-panel-2: #1a1917;
+  --color-line: #2c2a26;
   --color-accent: #c9844a;
+  --radius-card: 16px;
 }
 
 html {
@@ -32,7 +34,7 @@ body {
 }
 
 .wrap {
-  width: min(52rem, calc(100% - 2rem));
+  width: min(68rem, calc(100% - 2rem));
   margin-inline: auto;
 }
 
@@ -44,12 +46,13 @@ body {
   border: 1px solid var(--color-line);
   background: transparent;
   color: var(--color-ink);
-  padding: 0.5rem 1rem;
+  padding: 0.55rem 1.05rem;
   font: inherit;
   font-size: 13px;
   line-height: 1.2;
   cursor: pointer;
   text-decoration: none;
+  border-radius: 10px;
   transition:
     border-color 0.18s ease,
     color 0.18s ease,
@@ -91,6 +94,20 @@ body {
   transition: color 0.15s ease;
 }
 
+button.link-quiet {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
 .link-quiet:hover {
   color: var(--color-ink);
+}
+
+.panel {
+  border: 1px solid var(--color-line);
+  background: var(--color-panel);
+  border-radius: var(--radius-card);
 }

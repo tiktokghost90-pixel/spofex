@@ -25,7 +25,7 @@ export function ImageSlider({ images, alt }: Props) {
         <>
           <button
             type="button"
-            className="absolute top-1/2 left-2 -translate-y-1/2 border border-line bg-bg/90 px-2 py-1 text-[16px] leading-none text-ink backdrop-blur-sm hover:border-accent hover:text-accent"
+            className="absolute top-1/2 left-2 -translate-y-1/2 rounded-lg border border-line bg-bg/90 px-2 py-1 text-[16px] leading-none text-ink backdrop-blur-sm hover:border-accent hover:text-accent"
             aria-label="Previous image"
             onClick={(event) => {
               event.stopPropagation()
@@ -36,7 +36,7 @@ export function ImageSlider({ images, alt }: Props) {
           </button>
           <button
             type="button"
-            className="absolute top-1/2 right-2 -translate-y-1/2 border border-line bg-bg/90 px-2 py-1 text-[16px] leading-none text-ink backdrop-blur-sm hover:border-accent hover:text-accent"
+            className="absolute top-1/2 right-2 -translate-y-1/2 rounded-lg border border-line bg-bg/90 px-2 py-1 text-[16px] leading-none text-ink backdrop-blur-sm hover:border-accent hover:text-accent"
             aria-label="Next image"
             onClick={(event) => {
               event.stopPropagation()
@@ -45,7 +45,7 @@ export function ImageSlider({ images, alt }: Props) {
           >
             ›
           </button>
-          <span className="absolute right-2 bottom-2 border border-line bg-bg/90 px-1.5 py-0.5 text-[11px] text-muted backdrop-blur-sm">
+          <span className="absolute right-2 bottom-2 rounded-md border border-line bg-bg/90 px-1.5 py-0.5 text-[11px] text-muted backdrop-blur-sm">
             {index + 1}/{total}
           </span>
         </>
