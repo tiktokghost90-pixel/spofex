@@ -13,6 +13,7 @@ export default function App() {
   const [products, setProducts] = useState<Product[]>([])
   const [settings, setSettingsState] = useState<any>(DEFAULT_SETTINGS)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
   const [cart, setCart] = useState<CartItem[]>([])
   const [cartOpen, setCartOpen] = useState(false)
   const [mobileMenu, setMobileMenu] = useState(false)
@@ -45,6 +46,7 @@ export default function App() {
       setSettingsState(s)
     } catch (e) {
       console.error('Failed to load store data', e)
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
@@ -178,6 +180,7 @@ export default function App() {
           <HomePage 
             products={products} 
             settings={settings}
+            loadError={loadError}
           />
         )}
       </main>
@@ -389,12 +392,18 @@ function CartDrawer({ cart, updateQuantity, removeFromCart, clearCart, isOpen, o
   )
 }
 
-function HomePage({ products, settings }: { 
+function HomePage({ products, settings, loadError }: { 
   products: Product[]; 
-  settings: any; 
+  settings: any;
+  loadError?: boolean;
 }) {
   return (
     <div className="wrap">
+      {loadError && (
+        <div className="panel p-4 mb-6 border-red-500/40 text-red-300 text-sm">
+          Could not load products from the server. If you're running locally, use <code>npm run build && npx wrangler dev</code> instead of <code>npm run dev</code> — the API runs inside the Worker.
+        </div>
+      )}
       {/* Hero Section */}
       <motion.section 
         initial={{ opacity: 0, y: 20 }}
@@ -467,7 +476,7 @@ function HomePage({ products, settings }: {
                     </div>
                   )}
                   <p className="muted text-sm mb-2">{product.name}</p>
-                  <p className="text-2xl font-bold">${product.plans[0]?.price || 'Soon'}</p>
+                  <p className="text-2xl font-bold">{(() => { const fp = (product.plans || []).find(pl => pl.price != null && pl.price > 0); return fp ? `$${fp.price}` : 'Soon' })()}</p>
                 </motion.a>
               ))}
             </div>
@@ -485,6 +494,9 @@ function HomePage({ products, settings }: {
         id="products"
       >
         <h2 className="text-3xl font-bold mb-8">Featured Products</h2>
+        {products.length === 0 && !loadError && (
+          <p className="muted py-8 text-center">No products available right now.</p>
+        )}
         <div className="grid md:grid-cols-3 gap-6">
           {products.slice(0, 3).map((product: Product, i: number) => (
             <motion.div
@@ -509,7 +521,7 @@ function HomePage({ products, settings }: {
                     <h3 className="text-xl font-bold mb-2">{product.name}</h3>
                     <p className="muted mb-4 line-clamp-2">{product.about}</p>
                     <div className="flex justify-between items-center">
-                      <span className="text-2xl font-bold text-gradient">${product.plans[0]?.price || 'Soon'}</span>
+                      <span className="text-2xl font-bold text-gradient">{(() => { const fp = (product.plans || []).find(pl => pl.price != null && pl.price > 0); return fp ? `$${fp.price}` : 'Soon' })()}</span>
                       <span className="badge badge-violet">Popular</span>
                     </div>
                   </div>
@@ -588,9 +600,11 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
   onOtherPayment: () => void;
 }) {
   const [i, setI] = useState(0)
-  const base = product.plans[i]
+  const plans = product.plans || []
+  const base = plans[i]
   const plan = base && { ...base, price: base.price, stock: base.stock }
-  const canBuy = plan?.stock > 0 && plan.price !== null && plan.price > 0
+  const price = plan?.price
+  const canBuy = !!plan && (plan.stock ?? 0) > 0 && price != null && price > 0
 
   return (
     <div className="wrap py-12">
@@ -625,9 +639,11 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
           <div className="panel p-6 space-y-6">
             <h2 className="text-xl font-bold">Select Plan</h2>
             <div className="space-y-3">
-              {product.plans.map((p, n) => (
+              {plans.length === 0 ? (
+                <p className="muted text-center py-4">No plans available right now.</p>
+              ) : plans.map((p, n) => (
                 <button 
-                  key={p.value} 
+                  key={`${p.label}-${n}`} 
                   aria-pressed={n === i} 
                   onClick={() => setI(n)} 
                   className="choice w-full p-5 text-left"
@@ -653,7 +669,7 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
               <div className="flex justify-between items-center">
                 <div>
                   <p className="text-3xl font-bold text-gradient">
-                    {plan?.price !== null && plan.price > 0 ? `$${plan.price}` : 'Coming soon'}
+                    {price != null && price > 0 ? `$${price}` : 'Coming soon'}
                   </p>
                   <p className={`text-sm ${plan?.stock > 0 ? 'text-green-400' : 'text-red-400'}`}>
                     {plan?.stock > 0 ? `${plan.stock} in stock` : 'Out of stock'}
