@@ -5,8 +5,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
   try {
     const ip = getClientIP(request)
     
-    // Rate limiting: 5 orders per minute per IP
-    if (!checkRateLimit(ip, 5, 60000)) {
+    // Rate limiting: 10 orders per minute per IP
+    if (!checkRateLimit(ip, 10, 60000)) {
       return new Response(JSON.stringify({ error: 'Too many requests' }), {
         status: 429,
         headers: { 'Content-Type': 'application/json' }
@@ -15,10 +15,18 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
     const body: any = await request.json()
     const { product_id, plan_id, discord, email, payment_method, tx_id, coupon_code, amount } = body
+    const quantity = Math.floor(Number(body.quantity) || 1)
 
     // Validate required fields
     if (!product_id || !plan_id || !discord || !payment_method) {
       return new Response(JSON.stringify({ error: 'Missing required fields' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    }
+
+    if (quantity < 1 || quantity > 10) {
+      return new Response(JSON.stringify({ error: 'Invalid quantity' }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' }
       })
@@ -36,8 +44,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       })
     }
 
-    // Verify amount matches server-side price
-    const expectedAmount = plan.price_cents
+    // Verify amount matches server-side price (price × quantity)
+    const expectedAmount = plan.price_cents * quantity
     if (amount && Math.abs(amount * 100 - expectedAmount) > 1) {
       return new Response(JSON.stringify({ error: 'Invalid amount' }), {
         status: 400,
@@ -51,7 +59,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     ).bind(plan_id).first<any>()
 
     const availableStock = stockResult?.count || 0
-    if (availableStock === 0) {
+    if (availableStock < quantity) {
       return new Response(JSON.stringify({ error: 'Out of stock' }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' }
@@ -66,11 +74,11 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       ).bind(coupon_code).first<any>()
       
       if (coupon) {
-        discountAmount = Math.floor(plan.price_cents * (coupon.discount_percent / 100))
+        discountAmount = Math.floor(plan.price_cents * quantity * (coupon.discount_percent / 100))
       }
     }
 
-    const amountCents = plan.price_cents - discountAmount
+    const amountCents = plan.price_cents * quantity - discountAmount
 
     // Check for duplicate transaction ID with UNIQUE constraint
     if (tx_id) {
@@ -108,7 +116,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       discord,
       plan.product_id,
       plan_id,
-      1,
+      quantity,
       amountCents,
       payment_method,
       tx_id || null,

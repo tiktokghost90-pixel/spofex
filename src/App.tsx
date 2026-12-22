@@ -799,16 +799,17 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
 
     try {
       let firstToken = ''
-      for (const item of checkoutItems) {
+      for (const [idx, item] of checkoutItems.entries()) {
         if (!item.planId) throw new Error('Missing plan information. Please re-add the item to your cart.')
         const order = await createOrder({
           product_id: item.productId,
           plan_id: item.planId,
           discord,
           payment_method: selectedMethod,
-          tx_id: txid || undefined,
+          tx_id: idx === 0 ? txid || undefined : undefined,
           coupon_code: discount > 0 ? couponCode : undefined,
           amount: item.price * item.quantity,
+          quantity: item.quantity,
         })
         if (!firstToken) firstToken = order.order_token
       }

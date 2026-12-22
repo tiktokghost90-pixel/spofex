@@ -66,6 +66,7 @@ export const createOrder = async (payload: {
   tx_id?: string
   coupon_code?: string
   amount?: number
+  quantity?: number
 }): Promise<{ order_id: string; order_token: string; amount: number; status: string }> => {
   return api('/api/orders', {
     method: 'POST',
