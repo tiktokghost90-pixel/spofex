@@ -1,4 +1,4 @@
-export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number }
+export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number; visible?: number }
 export type Product = { id: string; name: string; about: string; image: string; plans: Plan[] }
 
 export const DEFAULT_SETTINGS = {
@@ -30,6 +30,7 @@ const mapPlan = (pl: any): Plan => ({
   value: pl.duration_value ?? pl.value ?? 0,
   price: pl.price ?? (pl.price_cents != null ? pl.price_cents / 100 : null),
   stock: pl.stock ?? 0,
+  visible: pl.visible,
 })
 
 const mapProduct = (p: any): Product => ({
@@ -105,7 +106,13 @@ export const adminProducts = () => adminApi('products')
 export const adminProductAction = (payload: any) =>
   adminApi('products', { method: 'POST', body: JSON.stringify(payload) })
 export const adminPlanPrice = (plan_id: number, price_cents: number) =>
-  adminApi('plans', { method: 'POST', body: JSON.stringify({ plan_id, price_cents }) })
+  adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'price', plan_id, price_cents }) })
+export const adminAddPlan = (product_id: string, label: string, duration_value: number, price_cents: number) =>
+  adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'add', product_id, label, duration_value, price_cents }) })
+export const adminTogglePlan = (plan_id: number, visible: boolean) =>
+  adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'toggle', plan_id, visible }) })
+export const adminDeletePlan = (plan_id: number) =>
+  adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'delete', plan_id }) })
 export const adminSetStock = (plan_id: number, stock: number) =>
   adminApi('stock', { method: 'POST', body: JSON.stringify({ plan_id, stock }) })
 export const adminOrders = () => adminApi('orders')

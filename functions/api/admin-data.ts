@@ -95,6 +95,39 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     // ---------- PLANS ----------
     if (action === 'plans' && method === 'POST') {
       const body: any = await request.json()
+      const op = body.action || 'price'
+
+      if (op === 'add') {
+        const { product_id, label, duration_value, price_cents } = body
+        if (!product_id || !label) return json({ error: 'product_id and label required' }, 400)
+        const result = await env.DB.prepare(
+          `INSERT INTO plans (product_id, label, duration_value, duration_unit, price_cents, visible)
+           VALUES (?, ?, ?, 'custom', ?, 1)`
+        ).bind(product_id, String(label), Math.floor(Number(duration_value) || 0), Math.round(Number(price_cents) || 0)).run()
+        return json({ success: true, plan_id: (result.meta as any)?.last_row_id })
+      }
+
+      if (op === 'toggle') {
+        const { plan_id, visible } = body
+        if (!plan_id || visible == null) return json({ error: 'plan_id and visible required' }, 400)
+        await env.DB.prepare(
+          'UPDATE plans SET visible = ?, updated_at = unixepoch() WHERE id = ?'
+        ).bind(visible ? 1 : 0, plan_id).run()
+        return json({ success: true })
+      }
+
+      if (op === 'delete') {
+        const { plan_id } = body
+        if (!plan_id) return json({ error: 'plan_id required' }, 400)
+        try {
+          await env.DB.prepare('DELETE FROM plans WHERE id = ?').bind(plan_id).run()
+        } catch {
+          return json({ error: 'Cannot delete plan with existing orders — disable it instead' }, 400)
+        }
+        return json({ success: true })
+      }
+
+      // default: update price
       const { plan_id, price_cents } = body
       if (!plan_id || price_cents == null) return json({ error: 'plan_id and price_cents required' }, 400)
       await env.DB.prepare(

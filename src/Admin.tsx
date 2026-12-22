@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import {
   getAdminToken, setAdminToken, clearAdminToken,
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
+  adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
@@ -27,7 +28,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       ])
       setProductsState((p.products || []).map((x: any) => ({
         id: x.id, name: x.name, about: x.about, image: x.image,
-        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock })),
+        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible })),
       })))
       setSettingsState(s.settings || {})
       setOrders(o.orders || [])
@@ -147,6 +148,45 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const togglePlan = async (planId: number | undefined, visible: boolean) => {
+    if (!planId) return
+    try {
+      await adminTogglePlan(planId, visible)
+      setMsg(visible ? 'Plan enabled!' : 'Plan disabled!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const addPlan = async (productId: string) => {
+    const label = window.prompt('Plan name (e.g. 1 Week, 2 Weeks, 1 Month, Lifetime, One Time Use):')
+    if (!label) return
+    const price = parseFloat(window.prompt('Price ($):') || '0') || 0
+    const stock = parseInt(window.prompt('Stock:') || '0') || 0
+    try {
+      const res: any = await adminAddPlan(productId, label, 0, Math.round(price * 100))
+      const planId = res?.plan_id
+      if (planId && stock > 0) await adminSetStock(planId, stock)
+      setMsg('Plan added!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const removePlan = async (planId: number | undefined, label: string) => {
+    if (!planId) return
+    if (!confirm(`Delete plan "${label}"? Plans with orders cannot be deleted — disable it instead.`)) return
+    try {
+      await adminDeletePlan(planId)
+      setMsg('Plan deleted!')
+      await refresh()
+    } catch (e: any) {
+      setMsg(e.message)
     }
   }
 
@@ -281,9 +321,14 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                     </div>
                   )}
                   <div className="space-y-2 pt-4 border-t border-[var(--border)]">
-                    <h4 className="font-semibold text-sm mb-3">Plans & Stock</h4>
-                    {p.plans.map((plan, idx) => (
-                      <div key={idx} className="grid grid-cols-3 gap-2">
+                    <div className="flex justify-between items-center mb-3">
+                      <h4 className="font-semibold text-sm">Plans & Stock</h4>
+                      <button type="button" className="text-xs btn btn-outline py-1 px-3" onClick={() => addPlan(p.id)}>+ Add Plan</button>
+                    </div>
+                    {p.plans.map((plan, idx) => {
+                      const isOn = plan.visible !== 0
+                      return (
+                      <div key={idx} className={`grid grid-cols-[1fr_auto_auto_auto_auto] gap-2 items-end ${isOn ? '' : 'opacity-50'}`}>
                         <div className="p-2 bg-[var(--bg-dark)] rounded-lg border border-[var(--border)]">
                           <p className="muted text-xs mb-1">Plan</p>
                           <p className="font-medium text-sm">{plan.label}</p>
@@ -291,7 +336,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                         <div>
                           <label className="block text-xs muted mb-1">Price ($)</label>
                           <input 
-                            type="number" step="0.01" className="field text-sm py-2" 
+                            type="number" step="0.01" className="field text-sm py-2 w-24" 
                             defaultValue={plan.price || 0} 
                             onBlur={(e) => updatePlanPrice(plan.id, parseFloat(e.target.value) || 0)} 
                           />
@@ -299,13 +344,28 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                         <div>
                           <label className="block text-xs muted mb-1">Stock</label>
                           <input 
-                            type="number" className="field text-sm py-2" 
+                            type="number" className="field text-sm py-2 w-20" 
                             defaultValue={plan.stock} 
                             onBlur={(e) => updatePlanStock(plan.id, parseInt(e.target.value) || 0)} 
                           />
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => togglePlan(plan.id, !isOn)}
+                          className={`px-3 py-2 text-xs font-semibold rounded-lg border transition-colors ${isOn ? 'border-green-500/50 text-green-400' : 'border-red-500/50 text-red-400'}`}
+                          title={isOn ? 'Plan is ON — click to hide it from the store' : 'Plan is OFF — click to show it'}
+                        >
+                          {isOn ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          className="px-2 py-2 text-xs muted hover:text-red-400"
+                          onClick={() => removePlan(plan.id, plan.label)}
+                          title="Delete plan"
+                        >×</button>
                       </div>
-                    ))}
+                      )
+                    })}
                   </div>
                   <button className="btn py-2" value="edit_product">Update Product</button>
                 </form>
