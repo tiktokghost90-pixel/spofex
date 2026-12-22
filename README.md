@@ -1,32 +1,97 @@
-# React + TypeScript + Vite
+# Spofex - متجر البرمجيات
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+متجر حديث لبيع بطاقات وأكواد البرمجيات مع نظام دفع بالعملات المشفرة.
 
-Currently, two official plugins are available:
+## التشغيل المحلي (بدون قاعدة بيانات)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+الموقع يعمل حالياً بـ localStorage للتطوير والاختبار:
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+افتح http://localhost:5173
+
+## لوحة الإدارة
+
+اذهب إلى `#admin` أو انقر على "Admin" في التذييل
+
+كلمة المرور: `skodler`
+
+### إعدادات اللوحة
+
+1. **Discord Invite URL**: رابط دعوة سيرفر Discord الخاص بك
+2. **Discord Webhook URL**: رابط webhook Discord لإرسال إشعارات الطلبات
+3. **Accent Color**: لون الموقع (مثال: #8b7cff)
+4. **Binance Pay ID**: معرف Binance Pay الخاص بك
+5. **USDT Address**: عنوان محفظة USDT
+6. **USDT Network**: الشبكة (TRC20, ERC20, BEP20)
+
+### إدارة المنتجات
+
+- إضافة منتجات جديدة
+- تعديل الاسم والوصف والصورة
+- تعديل الأسعار والمخزون لكل خطة
+
+### الطلبات
+
+- عرض جميع الطلبات
+- معلومات العميل والمنتج والدفع
+
+## إعداد قاعدة البيانات (للإنتاج)
+
+### Cloudflare D1
+
+```bash
+npx wrangler d1 create spofex
+```
+
+ضع `database_id` في `wrangler.toml`
+
+```bash
+npx wrangler d1 migrations apply spofex --local
+```
+
+### Cloudflare R2 (لصور الإثبات)
+
+```bash
+npx wrangler r2 bucket create spofex-proofs
+```
+
+### النشر
+
+```bash
+npm run build
+npx wrangler pages deploy dist
+```
+
+### متغيرات البيئة
+
+في إعدادات Cloudflare Pages:
+
+```
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN
+ADMIN_SALT=your_salt
+ADMIN_PASSWORD_HASH=your_hash
+PAY_BINANCE_ID=your_binance_id
+PAY_USDT_ADDRESS=your_usdt_address
+PAY_USDT_NETWORK=TRC20
+```
+
+## إنشاء كلمة مرور الإدارة
+
+```bash
+node hash-password.mjs "your-password"
+```
+
+## الميزات
+
+- ✅ تصميم حديث وعصري
+- ✅ دعم RTL واللغة الإنجليزية
+- ✅ الدفع بـ Binance Pay و USDT
+- ✅ إشعارات Discord webhook للطلبات
+- ✅ إدارة المخزون
+- ✅ لوحة إدارة كاملة
+- ✅ نظام سلة التسوق
+- ✅ صور المنتجات

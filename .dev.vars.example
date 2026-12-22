@@ -1,0 +1,9 @@
+# Copy to .dev.vars for local Cloudflare Pages dev. .dev.vars is gitignored.
+# Production: set DISCORD_WEBHOOK_URL in the Cloudflare Pages project settings.
+# Never commit the real URL or put it in frontend code.
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN
+ADMIN_SALT=
+ADMIN_PASSWORD_HASH=
+PAY_BINANCE_ID=
+PAY_USDT_ADDRESS=
+PAY_USDT_NETWORK=TRC20

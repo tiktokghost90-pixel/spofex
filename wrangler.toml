@@ -1,0 +1,12 @@
+name = "spofex"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "spofex"
+database_id = "fe614be1-32f8-45f8-8092-e3d5ca2aaef1"
+
+[[r2_buckets]]
+binding = "PROOFS"
+bucket_name = "spofex-proofs"
