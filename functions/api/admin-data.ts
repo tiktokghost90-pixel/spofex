@@ -187,6 +187,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           txid: o.tx_id,
           status: o.status,
           coupon: o.coupon_code,
+          proof: o.proof_image_url,
           date: o.created_at ? new Date(o.created_at * 1000).toISOString() : null,
         })),
       })

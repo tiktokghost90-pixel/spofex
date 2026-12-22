@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { OrderStatus } from './Checkout'
 import { Admin } from './Admin'
-import { fetchProducts, fetchSettings, validateCoupon, createOrder, DEFAULT_SETTINGS, type Product } from './data/store'
+import { fetchProducts, fetchSettings, validateCoupon, createOrder, uploadProof, DEFAULT_SETTINGS, type Product } from './data/store'
 
 const idFromHash = () => {
   const raw = window.location.hash.slice(1)
@@ -727,6 +727,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
   const [selectedMethod, setSelectedMethod] = useState('')
   const [discord, setDiscord] = useState('')
   const [txid, setTxid] = useState('')
+  const [proofFile, setProofFile] = useState<File | null>(null)
   const [processing, setProcessing] = useState(false)
   const [success, setSuccess] = useState(false)
   const [orderToken, setOrderToken] = useState('')
@@ -798,6 +799,13 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
     setProcessing(true)
 
     try {
+      // Upload payment receipt once for the whole checkout
+      let proofUrl: string | undefined
+      if (proofFile) {
+        const { key } = await uploadProof(proofFile)
+        proofUrl = `/api/proof/${key}`
+      }
+
       let firstToken = ''
       for (const [idx, item] of checkoutItems.entries()) {
         if (!item.planId) throw new Error('Missing plan information. Please re-add the item to your cart.')
@@ -810,6 +818,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           coupon_code: discount > 0 ? couponCode : undefined,
           amount: item.price * item.quantity,
           quantity: item.quantity,
+          proof_url: idx === 0 ? proofUrl : undefined,
         })
         if (!firstToken) firstToken = order.order_token
       }
@@ -1042,12 +1051,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
                     type="file" 
                     className="field" 
                     accept="image/*"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0]
-                      if (file) {
-                        console.log('📸 Payment proof uploaded:', file.name)
-                      }
-                    }}
+                    onChange={(e) => setProofFile(e.target.files?.[0] || null)}
                     required
                   />
                   <p className="muted text-sm mt-1">Upload a screenshot of your payment</p>

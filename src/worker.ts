@@ -7,6 +7,7 @@ import { onRequestPost as orderLegacyPost, onRequestGet as orderLegacyGet } from
 import { handleAdminApi } from '../functions/api/admin-data'
 import { onRequestGet as couponsGet } from '../functions/api/coupons'
 import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
+import { onRequestGet as proofGet, onRequestPost as proofPost } from '../functions/api/proof'
 
 interface Env {
   DB: D1Database
@@ -56,6 +57,19 @@ export default {
       // /api/order-status (public, token-protected)
       if (path === '/api/order-status') {
         if (method === 'GET') return orderStatusGet({ request, env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/proof — upload receipt (POST) and serve receipt (GET /api/proof/:key)
+      if (path === '/api/proof') {
+        if (method === 'POST') return proofPost({ request, env } as any)
+        return methodNotAllowed()
+      }
+      const proofMatch = path.match(/^\/api\/proof\/(.+)$/)
+      if (proofMatch) {
+        if (method === 'GET') {
+          return proofGet({ params: { key: decodeURIComponent(proofMatch[1]) }, request, env } as any)
+        }
         return methodNotAllowed()
       }
 

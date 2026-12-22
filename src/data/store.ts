@@ -67,12 +67,22 @@ export const createOrder = async (payload: {
   coupon_code?: string
   amount?: number
   quantity?: number
+  proof_url?: string
 }): Promise<{ order_id: string; order_token: string; amount: number; status: string }> => {
   return api('/api/orders', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   })
+}
+
+export const uploadProof = async (file: File): Promise<{ key: string }> => {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch('/api/proof', { method: 'POST', body: form })
+  const data = (await res.json().catch(() => ({}))) as any
+  if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`)
+  return data
 }
 
 export const fetchOrderStatus = async (token: string): Promise<any> => {

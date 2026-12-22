@@ -15,6 +15,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
     const body: any = await request.json()
     const { product_id, plan_id, discord, email, payment_method, tx_id, coupon_code, amount } = body
+    const proofUrl = typeof body.proof_url === 'string' && body.proof_url.startsWith('/api/proof/') ? body.proof_url : null
     const quantity = Math.floor(Number(body.quantity) || 1)
 
     // Validate required fields
@@ -108,8 +109,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
     // Create order in database
     await env.DB.prepare(
-      `INSERT INTO orders (id, email, discord, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      `INSERT INTO orders (id, email, discord, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token, proof_image_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
     ).bind(
       orderId,
       email || null,
@@ -122,7 +123,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       tx_id || null,
       coupon_code || null,
       discountAmount,
-      orderToken
+      orderToken,
+      proofUrl
     ).run()
 
     // Send Discord webhook notification
@@ -150,6 +152,22 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           ],
           timestamp: new Date().toISOString()
         }]
+      }
+
+      if (proofUrl) {
+        webhookBody.embeds[0].fields.push({
+          name: 'Payment Receipt',
+          value: `[View receipt](${new URL(proofUrl, request.url).href})`,
+          inline: false,
+        })
+      }
+
+      if (tx_id) {
+        webhookBody.embeds[0].fields.push({
+          name: 'Transaction ID',
+          value: tx_id,
+          inline: false,
+        })
       }
 
       if (settingsMap.admin_tag_name) {

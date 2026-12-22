@@ -515,6 +515,16 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                         <p className="font-semibold break-all">{order.txid || 'N/A'}</p>
                       </div>
                       <div>
+                        <p className="muted text-xs mb-1">Receipt</p>
+                        {order.proof ? (
+                          <a href={order.proof} target="_blank" rel="noopener noreferrer">
+                            <img src={order.proof} alt="Receipt" className="h-16 rounded-lg border border-[var(--border)] object-cover" />
+                          </a>
+                        ) : (
+                          <p className="font-semibold">N/A</p>
+                        )}
+                      </div>
+                      <div>
                         <p className="muted text-xs mb-1">Status</p>
                         <p className="font-semibold">{order.status}</p>
                         {order.status === 'pending' && (
