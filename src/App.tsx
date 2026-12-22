@@ -607,7 +607,7 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
   const base = plans[i]
   const plan = base && { ...base, price: base.price, stock: base.stock }
   const price = plan?.price
-  const canBuy = !!plan && (plan.stock ?? 0) > 0 && price != null && price > 0
+  const canBuy = !!plan && price != null && price > 0
 
   return (
     <div className="wrap py-12">
@@ -654,9 +654,6 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
                   <div className="flex justify-between items-center">
                     <div>
                       <span className="font-semibold text-lg">{p.label}</span>
-                      <p className={`text-sm ${p.stock > 0 ? 'text-green-400' : 'text-red-400'}`}>
-                        {p.stock > 0 ? `${p.stock} available` : 'Out of stock'}
-                      </p>
                     </div>
                     <div className="text-right">
                       <span className="text-2xl font-bold text-gradient">
@@ -673,9 +670,6 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
                 <div>
                   <p className="text-3xl font-bold text-gradient">
                     {price != null && price > 0 ? `$${price}` : 'Coming soon'}
-                  </p>
-                  <p className={`text-sm ${plan?.stock > 0 ? 'text-green-400' : 'text-red-400'}`}>
-                    {plan?.stock > 0 ? `${plan.stock} in stock` : 'Out of stock'}
                   </p>
                 </div>
               </div>

@@ -311,7 +311,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                   )}
                   <div className="space-y-2 pt-4 border-t border-[var(--border)]">
                     <div className="flex justify-between items-center mb-3">
-                      <h4 className="font-semibold text-sm">Plans & Stock</h4>
+                      <h4 className="font-semibold text-sm">Plans</h4>
                       <button type="button" className="text-xs btn btn-outline py-1 px-3" onClick={() => addPlan(p.id)}>+ Add Plan</button>
                     </div>
                     {p.plans.map((plan, idx) => {
