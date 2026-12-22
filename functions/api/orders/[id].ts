@@ -31,7 +31,7 @@ export async function onRequestGet({ params, request, env }: { params: any; requ
        JOIN products p ON o.product_id = p.id 
        JOIN plans pl ON o.plan_id = pl.id 
        WHERE o.id = ? AND o.order_token = ?`
-    ).bind(orderId, token).first()
+    ).bind(orderId, token).first<any>()
 
     if (!order) {
       return new Response(JSON.stringify({ error: 'Order not found' }), {

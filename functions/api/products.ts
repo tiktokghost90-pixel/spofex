@@ -9,7 +9,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
       // Get specific product with plans
       const product = await env.DB.prepare(
         'SELECT * FROM products WHERE id = ? AND visible = 1'
-      ).bind(productId).first()
+      ).bind(productId).first<any>()
 
       if (!product) {
         return new Response(JSON.stringify({ error: 'Product not found' }), {
@@ -27,7 +27,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
         plans.results.map(async (plan: any) => {
           const stockResult = await env.DB.prepare(
             'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-          ).bind(plan.id).first()
+          ).bind(plan.id).first<any>()
           return {
             ...plan,
             price: plan.price_cents / 100, // Convert cents to dollars
@@ -58,7 +58,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
             plans.results.map(async (plan: any) => {
               const stockResult = await env.DB.prepare(
                 'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-              ).bind(plan.id).first()
+              ).bind(plan.id).first<any>()
               return {
                 ...plan,
                 price: plan.price_cents / 100,

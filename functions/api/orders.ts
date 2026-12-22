@@ -13,7 +13,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       })
     }
 
-    const body = await request.json()
+    const body: any = await request.json()
     const { product_id, plan_id, discord, email, payment_method, tx_id, coupon_code, amount } = body
 
     // Validate required fields
@@ -27,7 +27,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     // Get plan details from database (never trust browser)
     const plan = await env.DB.prepare(
       'SELECT p.*, prod.name as product_name FROM plans p JOIN products prod ON p.product_id = prod.id WHERE p.id = ? AND p.visible = 1 AND prod.visible = 1'
-    ).bind(plan_id).first()
+    ).bind(plan_id).first<any>()
 
     if (!plan) {
       return new Response(JSON.stringify({ error: 'Plan not found' }), {
@@ -48,7 +48,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     // Check stock availability
     const stockResult = await env.DB.prepare(
       'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-    ).bind(plan_id).first()
+    ).bind(plan_id).first<any>()
 
     const availableStock = stockResult?.count || 0
     if (availableStock === 0) {
@@ -63,7 +63,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     if (coupon_code) {
       const coupon = await env.DB.prepare(
         'SELECT * FROM coupons WHERE code = ? AND active = 1'
-      ).bind(coupon_code).first()
+      ).bind(coupon_code).first<any>()
       
       if (coupon) {
         discountAmount = Math.floor(plan.price_cents * (coupon.discount_percent / 100))
@@ -77,7 +77,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       try {
         const existingOrder = await env.DB.prepare(
           'SELECT id FROM orders WHERE tx_id = ?'
-        ).bind(tx_id).first()
+        ).bind(tx_id).first<any>()
 
         if (existingOrder) {
           return new Response(JSON.stringify({ error: 'Transaction ID already used' }), {

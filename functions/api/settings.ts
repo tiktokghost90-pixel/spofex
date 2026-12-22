@@ -53,7 +53,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       })
     }
 
-    const body = await request.json()
+    const body: any = await request.json()
     const { settings } = body
 
     if (!settings || typeof settings !== 'object') {

@@ -14,7 +14,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       })
     }
 
-    const body = await request.json()
+    const body: any = await request.json()
     const { tx_id, proof_image_url, order_id } = body
 
     if (!order_id) {
@@ -27,7 +27,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     // Get order details
     const order = await env.DB.prepare(
       'SELECT * FROM orders WHERE id = ?'
-    ).bind(order_id).first()
+    ).bind(order_id).first<any>()
 
     if (!order) {
       return new Response(JSON.stringify({ error: 'Order not found' }), {
@@ -74,7 +74,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
          LIMIT 1
        )
        RETURNING code`
-    ).bind(order_id, order.plan_id).first()
+    ).bind(order_id, order.plan_id).first<any>()
 
     if (!code) {
       return new Response(JSON.stringify({ error: 'No codes available' }), {
