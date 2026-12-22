@@ -140,17 +140,6 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
     }
   }
 
-  const updatePlanStock = async (planId: number | undefined, stock: number) => {
-    if (!planId) return
-    try {
-      await adminSetStock(planId, stock)
-      setMsg('Stock updated!')
-      await refresh()
-    } catch (e: any) {
-      setMsg('Failed: ' + e.message)
-    }
-  }
-
   const togglePlan = async (planId: number | undefined, visible: boolean) => {
     if (!planId) return
     try {
@@ -328,7 +317,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                     {p.plans.map((plan, idx) => {
                       const isOn = plan.visible !== 0
                       return (
-                      <div key={idx} className={`grid grid-cols-[1fr_auto_auto_auto_auto] gap-2 items-end ${isOn ? '' : 'opacity-50'}`}>
+                      <div key={idx} className={`grid grid-cols-[1fr_auto_auto_auto] gap-2 items-end ${isOn ? '' : 'opacity-50'}`}>
                         <div className="p-2 bg-[var(--bg-dark)] rounded-lg border border-[var(--border)]">
                           <p className="muted text-xs mb-1">Plan</p>
                           <p className="font-medium text-sm">{plan.label}</p>
@@ -339,14 +328,6 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                             type="number" step="0.01" className="field text-sm py-2 w-24" 
                             defaultValue={plan.price || 0} 
                             onBlur={(e) => updatePlanPrice(plan.id, parseFloat(e.target.value) || 0)} 
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs muted mb-1">Stock</label>
-                          <input 
-                            type="number" className="field text-sm py-2 w-20" 
-                            defaultValue={plan.stock} 
-                            onBlur={(e) => updatePlanStock(plan.id, parseInt(e.target.value) || 0)} 
                           />
                         </div>
                         <button
