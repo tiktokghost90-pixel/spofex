@@ -4,7 +4,10 @@ import { OrderStatus } from './Checkout'
 import { Admin } from './Admin'
 import { fetchProducts, fetchSettings, validateCoupon, createOrder, DEFAULT_SETTINGS, type Product } from './data/store'
 
-const idFromHash = () => window.location.hash.slice(1)
+const idFromHash = () => {
+  const raw = window.location.hash.slice(1)
+  try { return decodeURIComponent(raw) } catch { return raw }
+}
 
 type CartItem = { product: string; productId: string; planId?: number; name: string; duration: string; durationValue: number; price: number; quantity: number }
 
@@ -460,7 +463,7 @@ function HomePage({ products, settings, loadError }: {
               {products.slice(0, 4).map((product, i) => (
                 <motion.a
                   key={i}
-                  href={`#product/${product.id}`}
+                  href={`#product/${encodeURIComponent(product.id)}`}
                   initial={{ opacity: 0, y: 20 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: 0.6 + i * 0.1 }}
@@ -506,7 +509,7 @@ function HomePage({ products, settings, loadError }: {
               viewport={{ once: true }}
               transition={{ delay: i * 0.1 }}
             >
-              <a href={`#product/${product.id}`} className="block">
+              <a href={`#product/${encodeURIComponent(product.id)}`} className="block">
                 <div className="panel p-0 overflow-hidden hover:border-[var(--primary)] transition-all">
                   {product.image ? (
                     <div className="aspect-video overflow-hidden">
