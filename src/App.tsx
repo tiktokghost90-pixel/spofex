@@ -2,16 +2,17 @@ import { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { OrderStatus } from './Checkout'
 import { Admin } from './Admin'
-import { getProducts, getSettings, setProducts, processOrder, type Product } from './data/store'
+import { fetchProducts, fetchSettings, validateCoupon, createOrder, DEFAULT_SETTINGS, type Product } from './data/store'
 
 const idFromHash = () => window.location.hash.slice(1)
 
-type CartItem = { product: string; productId: string; name: string; duration: string; durationValue: number; price: number; quantity: number }
+type CartItem = { product: string; productId: string; planId?: number; name: string; duration: string; durationValue: number; price: number; quantity: number }
 
 export default function App() {
   const [id, setId] = useState(idFromHash)
   const [products, setProducts] = useState<Product[]>([])
-  const [settings, setSettingsState] = useState(getSettings())
+  const [settings, setSettingsState] = useState<any>(DEFAULT_SETTINGS)
+  const [loading, setLoading] = useState(true)
   const [cart, setCart] = useState<CartItem[]>([])
   const [cartOpen, setCartOpen] = useState(false)
   const [mobileMenu, setMobileMenu] = useState(false)
@@ -37,9 +38,20 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
+  const refreshData = async () => {
+    try {
+      const [p, s] = await Promise.all([fetchProducts(), fetchSettings()])
+      setProducts(p)
+      setSettingsState(s)
+    } catch (e) {
+      console.error('Failed to load store data', e)
+    } finally {
+      setLoading(false)
+    }
+  }
+
   useEffect(() => {
-    setProducts(getProducts())
-    setSettingsState(getSettings())
+    refreshData()
   }, [])
 
   useEffect(() => {
@@ -92,6 +104,7 @@ export default function App() {
     const item = {
       product: product.id,
       productId: product.id,
+      planId: plan.id,
       name: product.name,
       duration: plan.label,
       durationValue: plan.value,
@@ -117,10 +130,21 @@ export default function App() {
   const product = products.find((p) => `product/${p.id}` === id)
   const hash = window.location.hash
 
-  if (hash === '#admin') return <Admin onProductsChange={() => setProducts(getProducts())} onSettingsChange={() => setSettingsState(getSettings())} />
+  if (hash === '#admin') return <Admin onChanged={refreshData} />
   if (hash === '#cart') return <CartDrawer cart={cart} updateQuantity={updateQuantity} removeFromCart={removeFromCart} clearCart={clearCart} isOpen={true} onClose={() => window.location.hash = '#'} setCheckoutSource={setCheckoutSource} />
-  if (hash === '#checkout') return <CheckoutPage items={cart} clearCart={clearCart} source={checkoutSource} />
+  if (hash === '#checkout') return <CheckoutPage items={cart} clearCart={clearCart} source={checkoutSource} settings={settings} />
   if (id.startsWith('order/')) return <OrderStatus token={id.slice(6)} />
+
+  if (loading) {
+    return (
+      <div className="min-h-svh flex items-center justify-center">
+        <div className="text-center space-y-4">
+          <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-[var(--primary)] to-[var(--secondary)] animate-pulse mx-auto"></div>
+          <p className="muted">Loading store…</p>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="min-h-svh">
@@ -650,6 +674,7 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
                   onClick={() => addToCart({ 
                     product: product.id, 
                     productId: product.id,
+                    planId: base.id,
                     name: product.name, 
                     duration: base.label, 
                     durationValue: base.value,
@@ -674,22 +699,23 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
   )
 }
 
-function CheckoutPage({ items, clearCart, source = 'product' }: { 
+function CheckoutPage({ items, clearCart, source = 'product', settings }: { 
   items: CartItem[]; 
   clearCart: () => void; 
   source?: string;
+  settings: any;
 }) {
   const [selectedMethod, setSelectedMethod] = useState('')
   const [discord, setDiscord] = useState('')
   const [txid, setTxid] = useState('')
   const [processing, setProcessing] = useState(false)
   const [success, setSuccess] = useState(false)
+  const [orderToken, setOrderToken] = useState('')
+  const [orderError, setOrderError] = useState('')
   const [couponCode, setCouponCode] = useState('')
   const [discount, setDiscount] = useState(0)
   const [couponValid, setCouponValid] = useState<boolean | null>(null)
   const [buyNowItems, setBuyNowItems] = useState<CartItem[]>([])
-  const settings = getSettings()
-  const products = getProducts()
 
   // Check for buy now item on mount
   useEffect(() => {
@@ -720,16 +746,18 @@ function CheckoutPage({ items, clearCart, source = 'product' }: {
     )
   }
 
-  const applyCoupon = () => {
+  const applyCoupon = async () => {
     if (!couponCode) return
-    const { valid, discountPercent } = settings.coupons?.find((c: any) => c.code === couponCode && c.active) 
-      ? { valid: true, discountPercent: settings.coupons.find((c: any) => c.code === couponCode && c.active).discount_percent }
-      : { valid: false, discountPercent: 0 }
-    
-    if (valid) {
-      setDiscount(discountPercent)
-      setCouponValid(true)
-    } else {
+    try {
+      const result = await validateCoupon(couponCode)
+      if (result.valid) {
+        setDiscount(result.discount_percent || 0)
+        setCouponValid(true)
+      } else {
+        setDiscount(0)
+        setCouponValid(false)
+      }
+    } catch {
       setDiscount(0)
       setCouponValid(false)
     }
@@ -737,6 +765,7 @@ function CheckoutPage({ items, clearCart, source = 'product' }: {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    setOrderError('')
     
     if (selectedMethod === 'other') {
       if (settings.discord_invite) {
@@ -749,44 +778,31 @@ function CheckoutPage({ items, clearCart, source = 'product' }: {
 
     setProcessing(true)
 
-    for (const item of checkoutItems) {
-      const updatedProducts = products.map(p => {
-        if (p.id === item.productId) {
-          const newPlans = p.plans.map(plan => {
-            if (plan.value === item.durationValue && plan.stock > 0) {
-              console.log(`📉 Reducing stock for ${p.name} ${plan.label}: ${plan.stock} -> ${plan.stock - 1}`)
-              return { ...plan, stock: plan.stock - 1 }
-            }
-            return plan
-          })
-          return { ...p, plans: newPlans }
-        }
-        return p
-      })
-      setProducts(updatedProducts)
-
-      const orders = JSON.parse(localStorage.getItem('spofex_orders') || '[]')
-      const newOrder = {
-        product: item.name,
-        plan: item.duration,
-        price: item.price,
-        discounted_price: discount > 0 ? (item.price * (1 - discount / 100)).toFixed(2) : null,
-        coupon_code: discount > 0 ? couponCode : null,
-        discord,
-        method: selectedMethod,
-        txid,
-        date: new Date().toISOString()
+    try {
+      let firstToken = ''
+      for (const item of checkoutItems) {
+        if (!item.planId) throw new Error('Missing plan information. Please re-add the item to your cart.')
+        const order = await createOrder({
+          product_id: item.productId,
+          plan_id: item.planId,
+          discord,
+          payment_method: selectedMethod,
+          tx_id: txid || undefined,
+          coupon_code: discount > 0 ? couponCode : undefined,
+          amount: item.price * item.quantity,
+        })
+        if (!firstToken) firstToken = order.order_token
       }
-      orders.push(newOrder)
-      localStorage.setItem('spofex_orders', JSON.stringify(orders))
 
-      await processOrder(newOrder)
+      setOrderToken(firstToken)
+      setProcessing(false)
+      setSuccess(true)
+      clearCart()
+      sessionStorage.removeItem('buy_now_item')
+    } catch (err: any) {
+      setOrderError(err.message || 'Failed to create order. Please try again.')
+      setProcessing(false)
     }
-
-    setProcessing(false)
-    setSuccess(true)
-    clearCart()
-    sessionStorage.removeItem('buy_now_item')
   }
 
   if (success) {
@@ -802,7 +818,11 @@ function CheckoutPage({ items, clearCart, source = 'product' }: {
           </motion.div>
           <h2 className="text-2xl font-bold mb-3">Order Submitted!</h2>
           <p className="muted mb-6">Your order has been received. We'll process it and deliver your codes shortly.</p>
-          <a href="#" className="btn">Return to Store</a>
+          {orderToken && (
+            <a href={`#order/${orderToken}`} className="btn inline-block mb-4">Track Your Order</a>
+          )}
+          <br />
+          <a href="#" className="btn btn-outline">Return to Store</a>
         </div>
       </div>
     )
@@ -1015,6 +1035,7 @@ function CheckoutPage({ items, clearCart, source = 'product' }: {
               </>
             )}
 
+            {orderError && <p className="text-red-400 text-sm">{orderError}</p>}
             <button 
               type="submit" 
               className="btn w-full py-4 font-semibold text-lg" 

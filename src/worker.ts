@@ -4,17 +4,26 @@ import { onRequestGet as orderGet } from '../functions/api/orders/[id]'
 import { onRequestPost as orderVerifyPost } from '../functions/api/orders/[id]/verify'
 import { onRequestGet as settingsGet, onRequestPost as settingsPost } from '../functions/api/settings'
 import { onRequestPost as orderLegacyPost, onRequestGet as orderLegacyGet } from '../functions/api/order'
-import { onRequestPost as adminPost } from '../functions/api/admin'
+import { handleAdminApi } from '../functions/api/admin-data'
+import { onRequestGet as couponsGet } from '../functions/api/coupons'
+import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
 
 interface Env {
   DB: D1Database
   PROOFS: R2Bucket
   ASSETS: Fetcher
+  ADMIN_TOKEN?: string
 }
 
 const methodNotAllowed = () =>
   new Response(JSON.stringify({ error: 'Method not allowed' }), {
     status: 405,
+    headers: { 'Content-Type': 'application/json' },
+  })
+
+const json404 = () =>
+  new Response(JSON.stringify({ error: 'Not found' }), {
+    status: 404,
     headers: { 'Content-Type': 'application/json' },
   })
 
@@ -26,9 +35,27 @@ export default {
 
     // API routing — run_worker_first ensures these hit the worker
     if (path.startsWith('/api')) {
+      // /api/admin and /api/admin/*
+      if (path === '/api/admin' || path.startsWith('/api/admin/')) {
+        const sub = path === '/api/admin' ? '' : path.slice('/api/admin/'.length)
+        return handleAdminApi(request, env, sub)
+      }
+
       // /api/products
       if (path === '/api/products') {
         if (method === 'GET') return productsGet({ request, env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/coupons (public validation)
+      if (path === '/api/coupons') {
+        if (method === 'GET') return couponsGet({ request, env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/order-status (public, token-protected)
+      if (path === '/api/order-status') {
+        if (method === 'GET') return orderStatusGet({ request, env } as any)
         return methodNotAllowed()
       }
 
@@ -68,16 +95,7 @@ export default {
         return methodNotAllowed()
       }
 
-      // /api/admin
-      if (path === '/api/admin') {
-        if (method === 'POST') return adminPost({ request, env } as any)
-        return methodNotAllowed()
-      }
-
-      return new Response(JSON.stringify({ error: 'Not found' }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json' },
-      })
+      return json404()
     }
 
     // Static assets / SPA fallback

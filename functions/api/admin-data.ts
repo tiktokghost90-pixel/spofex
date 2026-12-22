@@ -1,0 +1,238 @@
+import type { Env } from '../../types/env'
+
+const json = (body: any, status = 200) =>
+  Response.json(body, { status, headers: { 'content-type': 'application/json' } })
+
+function isAdmin(request: Request, env: Env): boolean {
+  const token = (env as any).ADMIN_TOKEN
+  if (!token) return false
+  return request.headers.get('authorization') === `Bearer ${token}`
+}
+
+const stockCount = async (env: Env, planId: number) => {
+  const r = await env.DB.prepare(
+    `SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = 'available'`
+  ).bind(planId).first<any>()
+  return r?.count || 0
+}
+
+async function mapProducts(env: Env, admin = false) {
+  const products = await env.DB.prepare('SELECT * FROM products ORDER BY created_at').all<any>()
+  const out = []
+  for (const p of products.results) {
+    const plans = await env.DB.prepare(
+      'SELECT * FROM plans WHERE product_id = ? ORDER BY duration_value'
+    ).bind(p.id).all<any>()
+    const mappedPlans = []
+    for (const pl of plans.results) {
+      mappedPlans.push({
+        id: pl.id,
+        label: pl.label,
+        value: pl.duration_value,
+        price: pl.price_cents / 100,
+        price_cents: pl.price_cents,
+        stock: await stockCount(env, pl.id),
+        visible: pl.visible,
+      })
+    }
+    out.push({
+      id: p.id,
+      name: p.name,
+      about: p.description ?? p.about ?? '',
+      image: p.image_url ?? p.image ?? '',
+      visible: p.visible,
+      plans: mappedPlans,
+    })
+  }
+  if (admin) return out
+  return out.filter((p: any) => p.visible !== 0)
+    .map((p: any) => ({ ...p, plans: p.plans.filter((pl: any) => pl.visible !== 0) }))
+}
+
+export async function handleAdminApi(request: Request, env: Env, action: string): Promise<Response> {
+  if (!isAdmin(request, env)) return json({ error: 'Unauthorized' }, 401)
+  const method = request.method.toUpperCase()
+
+  try {
+    // ---------- PRODUCTS ----------
+    if (action === 'products' && method === 'GET') {
+      return json({ products: await mapProducts(env, true) })
+    }
+    if (action === 'products' && method === 'POST') {
+      const body: any = await request.json()
+      const { action: op, id, name, about, image } = body
+
+      if (op === 'create') {
+        if (!id || !name) return json({ error: 'id and name required' }, 400)
+        await env.DB.prepare(
+          'INSERT INTO products (id, name, description, image_url) VALUES (?, ?, ?, ?)'
+        ).bind(id, name, about || '', image || '').run()
+        const defaults = [
+          ['1 Week', 1], ['2 Weeks', 2], ['1 Month', 4], ['Lifetime', 999],
+        ]
+        for (const [label, value] of defaults) {
+          await env.DB.prepare(
+            `INSERT INTO plans (product_id, label, duration_value, duration_unit, price_cents, visible)
+             VALUES (?, ?, ?, 'custom', 0, 1)`
+          ).bind(id, label, value).run()
+        }
+        return json({ success: true })
+      }
+      if (op === 'update') {
+        await env.DB.prepare(
+          'UPDATE products SET name = ?, description = ?, image_url = ?, updated_at = unixepoch() WHERE id = ?'
+        ).bind(name, about || '', image || '', id).run()
+        return json({ success: true })
+      }
+      if (op === 'delete') {
+        await env.DB.prepare('UPDATE products SET visible = 0, updated_at = unixepoch() WHERE id = ?').bind(id).run()
+        await env.DB.prepare('UPDATE plans SET visible = 0 WHERE product_id = ?').bind(id).run()
+        return json({ success: true })
+      }
+      return json({ error: 'Unknown action' }, 400)
+    }
+
+    // ---------- PLANS ----------
+    if (action === 'plans' && method === 'POST') {
+      const body: any = await request.json()
+      const { plan_id, price_cents } = body
+      if (!plan_id || price_cents == null) return json({ error: 'plan_id and price_cents required' }, 400)
+      await env.DB.prepare(
+        'UPDATE plans SET price_cents = ?, updated_at = unixepoch() WHERE id = ?'
+      ).bind(Math.round(price_cents), plan_id).run()
+      return json({ success: true })
+    }
+
+    // ---------- STOCK ----------
+    if (action === 'stock' && method === 'POST') {
+      const body: any = await request.json()
+      const { plan_id, stock } = body
+      if (!plan_id || stock == null || stock < 0) return json({ error: 'plan_id and stock required' }, 400)
+      const target = Math.floor(stock)
+      const current = await stockCount(env, plan_id)
+      const plan = await env.DB.prepare('SELECT product_id FROM plans WHERE id = ?').bind(plan_id).first<any>()
+      if (!plan) return json({ error: 'Plan not found' }, 404)
+
+      if (target > current) {
+        const stmt = env.DB.prepare(
+          `INSERT INTO codes (product_id, plan_id, code, status) VALUES (?, ?, ?, 'available')`
+        )
+        const batch = []
+        for (let i = 0; i < target - current; i++) {
+          batch.push(stmt.bind(plan.product_id, plan_id, `AUTO-${plan_id}-${Date.now()}-${i}-${crypto.randomUUID().slice(0, 8)}`))
+        }
+        await env.DB.batch(batch)
+      } else if (target < current) {
+        const rows = await env.DB.prepare(
+          `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' ORDER BY id LIMIT ?`
+        ).bind(plan_id, current - target).all<any>()
+        if (rows.results.length) {
+          const del = env.DB.prepare('DELETE FROM codes WHERE id = ?')
+          await env.DB.batch(rows.results.map((r: any) => del.bind(r.id)))
+        }
+      }
+      return json({ success: true, stock: target })
+    }
+
+    // ---------- ORDERS ----------
+    if (action === 'orders' && method === 'GET') {
+      const orders = await env.DB.prepare(
+        `SELECT o.*, p.name as product_name, pl.label as plan_label
+         FROM orders o
+         JOIN products p ON o.product_id = p.id
+         JOIN plans pl ON o.plan_id = pl.id
+         ORDER BY o.created_at DESC LIMIT 500`
+      ).all<any>()
+      return json({
+        orders: orders.results.map((o: any) => ({
+          id: o.id,
+          product: o.product_name,
+          plan: o.plan_label,
+          price: o.amount_cents / 100,
+          discord: o.discord,
+          method: o.payment_method,
+          txid: o.tx_id,
+          status: o.status,
+          coupon: o.coupon_code,
+          date: o.created_at ? new Date(o.created_at * 1000).toISOString() : null,
+        })),
+      })
+    }
+    if (action === 'orders' && method === 'POST') {
+      const body: any = await request.json()
+      const { id, status } = body
+      if (!id || !['pending', 'paid', 'cancelled', 'refunded'].includes(status)) {
+        return json({ error: 'id and valid status required' }, 400)
+      }
+      const order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<any>()
+      if (!order) return json({ error: 'Order not found' }, 404)
+
+      if (status === 'paid' && order.status !== 'paid') {
+        // Manually confirm payment (e.g. Other Payment via Discord) — assign a code atomically
+        const code = await env.DB.prepare(
+          `UPDATE codes SET status = 'sold', order_id = ?, sold_at = unixepoch()
+           WHERE id = (SELECT id FROM codes WHERE plan_id = ? AND status = 'available' LIMIT 1)
+           RETURNING code`
+        ).bind(id, order.plan_id).first<any>()
+        if (!code) return json({ error: 'No codes available for this plan' }, 400)
+      }
+      await env.DB.prepare(
+        `UPDATE orders SET status = ?, payment_status = ?, updated_at = unixepoch() WHERE id = ?`
+      ).bind(status, status === 'paid' ? 'paid' : order.payment_status, id).run()
+      return json({ success: true })
+    }
+
+    // ---------- SETTINGS ----------
+    if (action === 'settings' && method === 'GET') {
+      const rows = await env.DB.prepare('SELECT key, value FROM settings').all<any>()
+      const settings = rows.results.reduce((acc: any, r: any) => { acc[r.key] = r.value; return acc }, {})
+      return json({ settings })
+    }
+    if (action === 'settings' && method === 'POST') {
+      const body: any = await request.json()
+      const settings = body.settings
+      if (!settings || typeof settings !== 'object') return json({ error: 'Invalid settings' }, 400)
+      for (const [key, value] of Object.entries(settings)) {
+        await env.DB.prepare(
+          'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
+        ).bind(key, String(value)).run()
+      }
+      return json({ success: true })
+    }
+
+    // ---------- COUPONS ----------
+    if (action === 'coupons' && method === 'GET') {
+      const rows = await env.DB.prepare('SELECT * FROM coupons ORDER BY created_at DESC').all<any>()
+      return json({ coupons: rows.results })
+    }
+    if (action === 'coupons' && method === 'POST') {
+      const body: any = await request.json()
+      const { action: op, code, discount_percent } = body
+      if (op === 'add') {
+        if (!code || !discount_percent) return json({ error: 'code and discount_percent required' }, 400)
+        try {
+          await env.DB.prepare(
+            'INSERT INTO coupons (code, discount_percent, active) VALUES (?, ?, 1)'
+          ).bind(String(code).toUpperCase(), Math.floor(discount_percent)).run()
+        } catch {
+          return json({ error: 'Coupon code already exists' }, 400)
+        }
+        return json({ success: true })
+      }
+      if (op === 'toggle') {
+        await env.DB.prepare('UPDATE coupons SET active = 1 - active, updated_at = unixepoch() WHERE code = ?').bind(code).run()
+        return json({ success: true })
+      }
+      if (op === 'delete') {
+        await env.DB.prepare('DELETE FROM coupons WHERE code = ?').bind(code).run()
+        return json({ success: true })
+      }
+      return json({ error: 'Unknown action' }, 400)
+    }
+
+    return json({ error: 'Not found' }, 404)
+  } catch (error) {
+    console.error('Admin API error:', error)
+    return json({ error: 'Internal server error' }, 500)
+  }
+}

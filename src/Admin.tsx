@@ -1,32 +1,72 @@
-import { useState, type FormEvent } from 'react'
-import { getProducts, setProducts, getSettings, setSettings, addCoupon, toggleCoupon, deleteCoupon, type Product } from './data/store'
+import { useEffect, useState, type FormEvent } from 'react'
+import {
+  getAdminToken, setAdminToken, clearAdminToken,
+  adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
+  adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
+  adminCoupons, adminCouponAction,
+  type Product,
+} from './data/store'
 
-export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange: () => void; onSettingsChange: () => void }) {
-  const [password, setPassword] = useState('')
-  const [loggedIn, setLoggedIn] = useState(false)
+export function Admin({ onChanged }: { onChanged: () => void }) {
+  const [token, setToken] = useState('')
+  const [loggedIn, setLoggedIn] = useState(!!getAdminToken())
   const [msg, setMsg] = useState('')
   const [tab, setTab] = useState<'products' | 'settings' | 'orders' | 'coupons'>('products')
-  const [products, setProductsState] = useState<Product[]>(getProducts())
-  const [settings, setSettingsState] = useState(getSettings())
-  const [orders] = useState<any[]>(JSON.parse(localStorage.getItem('spofex_orders') || '[]'))
+  const [products, setProductsState] = useState<Product[]>([])
+  const [settings, setSettingsState] = useState<any>({})
+  const [orders, setOrders] = useState<any[]>([])
+  const [coupons, setCoupons] = useState<any[]>([])
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
 
-  const login = () => {
-    if (password === 'skodler') {
-      setLoggedIn(true)
-      setMsg('Welcome back!')
-    } else {
-      setMsg('Invalid password')
+  const loadAll = async () => {
+    try {
+      const [p, s, o, c] = await Promise.all([
+        adminProducts(), adminSettings(), adminOrders(), adminCoupons(),
+      ])
+      setProductsState((p.products || []).map((x: any) => ({
+        id: x.id, name: x.name, about: x.about, image: x.image,
+        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock })),
+      })))
+      setSettingsState(s.settings || {})
+      setOrders(o.orders || [])
+      setCoupons(c.coupons || [])
+    } catch (e: any) {
+      if (e.message === 'unauthorized') {
+        setLoggedIn(false)
+        setMsg('Session expired. Please log in again.')
+      } else {
+        setMsg('Failed to load admin data: ' + e.message)
+      }
     }
   }
 
-  const saveSettings = (e: FormEvent<HTMLFormElement>) => {
+  useEffect(() => {
+    if (loggedIn) loadAll()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loggedIn])
+
+  const login = async () => {
+    if (!token) { setMsg('Enter your admin token'); return }
+    setAdminToken(token)
+    try {
+      await adminOrders()
+      setLoggedIn(true)
+      setMsg('Welcome back!')
+    } catch (e: any) {
+      clearAdminToken()
+      setMsg(e.message === 'unauthorized' ? 'Invalid admin token' : 'Login failed')
+    }
+  }
+
+  const refresh = async () => { await loadAll(); onChanged() }
+
+  const saveSettings = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const formData = new FormData(e.currentTarget)
     const newSettings = {
-      ...settings, // Preserve existing settings including coupons
+      ...settings,
       discord_invite: formData.get('discord_invite') as string,
       discord_webhook: formData.get('discord_webhook') as string,
       discord_username: formData.get('discord_username') as string,
@@ -41,91 +81,119 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
       usdt_icon_url: formData.get('usdt_icon_url') as string,
       other_payment_icon_url: formData.get('other_payment_icon_url') as string,
     }
-    setSettings(newSettings)
-    setSettingsState(newSettings)
-    setMsg('Settings saved successfully!')
-    onSettingsChange()
-  }
-
-  const addProduct = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault()
-    const formData = new FormData(e.currentTarget)
-    const newProduct: Product = {
-      id: formData.get('product_id') as string,
-      name: formData.get('product_name') as string,
-      about: formData.get('product_about') as string,
-      image: formData.get('product_image') as string,
-      plans: [
-        { label: '1 Week', value: 1, price: 0, stock: 0 },
-        { label: '2 Weeks', value: 2, price: 0, stock: 0 },
-        { label: '1 Month', value: 4, price: 0, stock: 0 },
-        { label: 'Lifetime', value: 999, price: 0, stock: 0 },
-      ]
+    try {
+      await adminSaveSettings(newSettings)
+      setSettingsState(newSettings)
+      setMsg('Settings saved successfully!')
+      onChanged()
+    } catch (e: any) {
+      setMsg('Failed to save settings: ' + e.message)
     }
-    setProducts([...products, newProduct])
-    setProductsState([...products, newProduct])
-    setMsg('Product added successfully!')
-    onProductsChange()
-    e.currentTarget.reset()
   }
 
-  const editProduct = (e: FormEvent<HTMLFormElement>) => {
+  const addProduct = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const formData = new FormData(e.currentTarget)
-    const id = formData.get('product_id') as string
-    const updated = products.map(p =>
-      p.id === id
-        ? {
-            ...p,
-            name: formData.get('product_name') as string,
-            about: formData.get('product_about') as string,
-            image: formData.get('product_image') as string,
-          }
-        : p
-    )
-    setProducts(updated)
-    setProductsState(updated)
-    setMsg('Product updated successfully!')
-    onProductsChange()
+    try {
+      await adminProductAction({
+        action: 'create',
+        id: formData.get('product_id'),
+        name: formData.get('product_name'),
+        about: formData.get('product_about'),
+        image: formData.get('product_image'),
+      })
+      setMsg('Product added successfully!')
+      await refresh()
+      e.currentTarget.reset()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
   }
 
-  const updatePlan = (productId: string, planIndex: number, field: 'price' | 'stock', value: number) => {
-    const updated = products.map(p => {
-      if (p.id === productId) {
-        const newPlans = [...p.plans]
-        newPlans[planIndex] = { ...newPlans[planIndex], [field]: value }
-        return { ...p, plans: newPlans }
-      }
-      return p
-    })
-    setProducts(updated)
-    setProductsState(updated)
-    setMsg('Plan updated successfully!')
-    onProductsChange()
+  const editProduct = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    const formData = new FormData(e.currentTarget)
+    try {
+      await adminProductAction({
+        action: 'update',
+        id: formData.get('product_id'),
+        name: formData.get('product_name'),
+        about: formData.get('product_about'),
+        image: formData.get('product_image'),
+      })
+      setMsg('Product updated successfully!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
   }
 
-  const deleteProduct = (id: string) => {
-    const updated = products.filter(p => p.id !== id)
-    setProducts(updated)
-    setProductsState(updated)
-    setMsg('Product deleted successfully!')
-    onProductsChange()
+  const updatePlanPrice = async (planId: number | undefined, price: number) => {
+    if (!planId) return
+    try {
+      await adminPlanPrice(planId, Math.round(price * 100))
+      setMsg('Price updated!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
   }
 
-  const handleAddCoupon = (e: FormEvent) => {
+  const updatePlanStock = async (planId: number | undefined, stock: number) => {
+    if (!planId) return
+    try {
+      await adminSetStock(planId, stock)
+      setMsg('Stock updated!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const deleteProduct = async (id: string) => {
+    if (!confirm('Delete this product? It will be hidden from the store.')) return
+    try {
+      await adminProductAction({ action: 'delete', id })
+      setMsg('Product deleted!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const setOrderStatus = async (id: string, status: string) => {
+    try {
+      await adminOrderStatus(id, status)
+      setMsg(`Order marked as ${status}`)
+      await loadAll()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const handleAddCoupon = async (e: FormEvent) => {
     e.preventDefault()
     if (!newCouponCode || !newCouponDiscount) {
       setMsg('Please fill in all fields')
       return
     }
-    const success = addCoupon(newCouponCode, parseFloat(newCouponDiscount))
-    if (success) {
+    try {
+      await adminCouponAction({ action: 'add', code: newCouponCode, discount_percent: parseFloat(newCouponDiscount) })
       setMsg('Coupon added successfully!')
       setNewCouponCode('')
       setNewCouponDiscount('')
-      setSettingsState(getSettings())
-    } else {
-      setMsg('Coupon code already exists')
+      await loadAll()
+    } catch (e: any) {
+      setMsg(e.message)
+    }
+  }
+
+  const couponAction = async (action: string, code: string) => {
+    try {
+      await adminCouponAction({ action, code })
+      await loadAll()
+    } catch (e: any) {
+      setMsg(e.message)
     }
   }
 
@@ -134,29 +202,25 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
     const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
 
-    return orders.filter(order => {
+    return orders.filter((order: any) => {
       const orderDate = new Date(order.date)
-      if (orderFilter === 'today') {
-        return orderDate >= today
-      } else if (orderFilter === 'week') {
-        return orderDate >= weekAgo
-      }
+      if (orderFilter === 'today') return orderDate >= today
+      if (orderFilter === 'week') return orderDate >= weekAgo
       return true
     })
   }
 
   const getTotalRevenue = () => {
-    const filtered = getFilteredOrders()
-    return filtered.reduce((sum: number, order: any) => sum + (order.price || 0), 0)
+    return getFilteredOrders().reduce((sum: number, order: any) => sum + (order.price || 0), 0)
   }
 
   if (!loggedIn) {
     return (
       <div className="min-h-svh flex items-center justify-center p-4" style={{ background: 'linear-gradient(135deg, var(--bg-dark) 0%, var(--bg-navy) 100%)' }}>
         <div className="panel p-8 w-full max-w-md pulse-glow">
-          <h1 className="text-2xl font-bold mb-6 text-center text-gradient">SPOFEX Admin Login</h1>
+          <h1 className="text-2xl font-bold mb-6 text-center text-gradient">RobRun Admin Login</h1>
           <div className="space-y-4">
-            <input type="password" className="field" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && login()} />
+            <input type="password" className="field" placeholder="Admin token" value={token} onChange={(e) => setToken(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && login()} />
             <button className="btn w-full py-3 font-semibold" onClick={login}>Login</button>
             <p role="status" className="text-center text-sm">{msg}</p>
           </div>
@@ -170,11 +234,11 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
       <header className="wrap flex items-center justify-between py-4 border-b border-[var(--border)]">
         <a href="#" className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-[var(--primary)] to-[var(--secondary)] flex items-center justify-center font-bold text-xl text-white shadow-lg shadow-[var(--primary)]/30">
-            S
+            R
           </div>
-          <span className="text-xl font-bold text-gradient tracking-wider">SPOFEX Admin</span>
+          <span className="text-xl font-bold text-gradient tracking-wider">RobRun Admin</span>
         </a>
-        <button className="muted hover:text-white text-sm" onClick={() => setLoggedIn(false)}>Logout</button>
+        <button className="muted hover:text-white text-sm" onClick={() => { clearAdminToken(); setLoggedIn(false) }}>Logout</button>
       </header>
       <main className="wrap py-8">
         <div className="flex gap-2 mb-6 flex-wrap">
@@ -226,11 +290,19 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
                         </div>
                         <div>
                           <label className="block text-xs muted mb-1">Price ($)</label>
-                          <input type="number" step="0.01" className="field text-sm py-2" value={plan.price || 0} onChange={(e) => updatePlan(p.id, idx, 'price', parseFloat(e.target.value) || 0)} />
+                          <input 
+                            type="number" step="0.01" className="field text-sm py-2" 
+                            defaultValue={plan.price || 0} 
+                            onBlur={(e) => updatePlanPrice(plan.id, parseFloat(e.target.value) || 0)} 
+                          />
                         </div>
                         <div>
                           <label className="block text-xs muted mb-1">Stock</label>
-                          <input type="number" className="field text-sm py-2" value={plan.stock} onChange={(e) => updatePlan(p.id, idx, 'stock', parseInt(e.target.value) || 0)} />
+                          <input 
+                            type="number" className="field text-sm py-2" 
+                            defaultValue={plan.stock} 
+                            onBlur={(e) => updatePlanStock(plan.id, parseInt(e.target.value) || 0)} 
+                          />
                         </div>
                       </div>
                     ))}
@@ -256,7 +328,7 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
               </div>
               <div>
                 <label className="block mb-2 text-sm font-medium">Admin Discord Tag (for webhook mentions)</label>
-                <input name="admin_tag_name" className="field" placeholder="e.g., frank.klop" defaultValue={settings.admin_tag_name || 'frank.klop'} />
+                <input name="admin_tag_name" className="field" placeholder="e.g., frank.klop" defaultValue={settings.admin_tag_name || ''} />
               </div>
               <div>
                 <label className="block mb-2 text-sm font-medium">Discord Webhook URL</label>
@@ -349,7 +421,7 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
             </div>
             {getFilteredOrders().length === 0 ? <p className="muted">No orders for this period</p> : (
               <div className="space-y-3">
-                {getFilteredOrders().map((order, idx) => (
+                {getFilteredOrders().map((order: any, idx: number) => (
                   <div key={idx} className="panel p-4">
                     <div className="grid md:grid-cols-4 gap-4 text-sm">
                       <div>
@@ -366,10 +438,10 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
                       </div>
                       <div>
                         <p className="muted text-xs mb-1">Date</p>
-                        <p className="font-semibold">{new Date(order.date).toLocaleString()}</p>
+                        <p className="font-semibold">{order.date ? new Date(order.date).toLocaleString() : 'N/A'}</p>
                       </div>
                     </div>
-                    <div className="grid md:grid-cols-3 gap-4 text-sm mt-3 pt-3 border-t border-[var(--border)]">
+                    <div className="grid md:grid-cols-4 gap-4 text-sm mt-3 pt-3 border-t border-[var(--border)]">
                       <div>
                         <p className="muted text-xs mb-1">Discord</p>
                         <p className="font-semibold">{order.discord}</p>
@@ -380,7 +452,17 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
                       </div>
                       <div>
                         <p className="muted text-xs mb-1">TXID</p>
-                        <p className="font-semibold">{order.txid || 'N/A'}</p>
+                        <p className="font-semibold break-all">{order.txid || 'N/A'}</p>
+                      </div>
+                      <div>
+                        <p className="muted text-xs mb-1">Status</p>
+                        <p className="font-semibold">{order.status}</p>
+                        {order.status === 'pending' && (
+                          <div className="flex gap-2 mt-1">
+                            <button className="text-xs text-green-400 hover:underline" onClick={() => setOrderStatus(order.id, 'paid')}>Mark paid</button>
+                            <button className="text-xs text-red-400 hover:underline" onClick={() => setOrderStatus(order.id, 'cancelled')}>Cancel</button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -418,13 +500,13 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
             </form>
             
             <div className="space-y-4">
-              <h2 className="text-xl font-bold">Coupons ({settings.coupons?.length || 0})</h2>
-              {(!settings.coupons || settings.coupons.length === 0) ? (
+              <h2 className="text-xl font-bold">Coupons ({coupons.length})</h2>
+              {coupons.length === 0 ? (
                 <p className="muted">No coupons yet</p>
               ) : (
                 <div className="space-y-3">
-                  {settings.coupons.map((coupon: any, idx: number) => (
-                    <div key={idx} className="panel p-4 flex justify-between items-center">
+                  {coupons.map((coupon: any) => (
+                    <div key={coupon.id} className="panel p-4 flex justify-between items-center">
                       <div>
                         <p className="font-bold text-lg">{coupon.code}</p>
                         <p className="muted text-sm">{coupon.discount_percent}% discount</p>
@@ -435,19 +517,13 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
                       <div className="flex gap-2">
                         <button 
                           className="btn btn-outline py-2 px-3 text-sm"
-                          onClick={() => {
-                            toggleCoupon(coupon.code)
-                            setSettingsState(getSettings())
-                          }}
+                          onClick={() => couponAction('toggle', coupon.code)}
                         >
                           {coupon.active ? 'Disable' : 'Enable'}
                         </button>
                         <button 
                           className="btn py-2 px-3 text-sm bg-red-500/20 hover:bg-red-500/30"
-                          onClick={() => {
-                            deleteCoupon(coupon.code)
-                            setSettingsState(getSettings())
-                          }}
+                          onClick={() => couponAction('delete', coupon.code)}
                         >
                           Delete
                         </button>
@@ -461,7 +537,7 @@ export function Admin({ onProductsChange, onSettingsChange }: { onProductsChange
         )}
       </main>
       <footer className="border-t border-[var(--border)] mt-20 py-6 text-center">
-        <p className="muted text-sm">SPOFEX Admin Panel</p>
+        <p className="muted text-sm">RobRun Admin Panel</p>
       </footer>
     </div>
   )

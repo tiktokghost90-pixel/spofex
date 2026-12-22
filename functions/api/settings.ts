@@ -43,10 +43,9 @@ export async function onRequestGet({ env }: { env: Env }) {
 
 export async function onRequestPost({ request, env }: { request: Request; env: Env }) {
   try {
-    // Check for admin authentication via Cloudflare Access
-    const authHeader = request.headers.get('CF-Access-Authenticated-User-Email')
-    
-    if (!authHeader) {
+    // Admin write — requires the ADMIN_TOKEN secret as a Bearer token
+    const adminToken = (env as any).ADMIN_TOKEN
+    if (!adminToken || request.headers.get('authorization') !== `Bearer ${adminToken}`) {
       return new Response(JSON.stringify({ error: 'Unauthorized' }), {
         status: 401,
         headers: { 'Content-Type': 'application/json' }
@@ -63,14 +62,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       })
     }
 
-    // Never allow updating sensitive settings via this endpoint
-    const FORBIDDEN_KEYS = ['discord_webhook', 'admin_tag_name']
-    
-    // Update each setting
+    // Update each setting (admin-authenticated, all keys allowed)
     for (const [key, value] of Object.entries(settings)) {
-      if (FORBIDDEN_KEYS.includes(key)) {
-        continue // Skip sensitive settings
-      }
       
       await env.DB.prepare(
         'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
