@@ -1,6 +1,6 @@
 import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus } from './lib'
-import { grantAccess, ensureCommandsRegistered, acceptOrderWithGrant, revokeGrant, buildGrantsView } from './grants'
+import { grantAccess, ensureCommandsRegistered, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled } from './grants'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -43,29 +43,33 @@ const reply = (content: string, ephemeral = true, extra: any = {}) => json({
 // Discord requires an initial response within ~3s. We defer immediately,
 // then finish work in ctx.waitUntil() and edit/follow up via the webhook.
 
-const appId = (env: Env) => (env as any).DISCORD_APPLICATION_ID || ''
+const appId = (env: Env) => ((env as any).DISCORD_APPLICATION_ID || '').trim()
+
+// The interaction payload carries the authoritative application_id —
+// prefer it over the secret (a wrong secret caused 404 Unknown Webhook).
+const whAppId = (interaction: any, env: Env) => interaction.application_id || appId(env)
 
 // Edit the deferred original response (@original). For component
 // interactions (type 5 defer) this edits the order message itself.
-const editOriginal = (env: Env, token: string, body: any) =>
-  discordFetch(env, `/webhooks/${appId(env)}/${token}/messages/@original`, {
+const editOriginal = (env: Env, app: string, token: string, body: any) =>
+  discordFetch(env, `/webhooks/${app}/${token}/messages/@original`, {
     method: 'PATCH',
     body: JSON.stringify(body),
   })
 
 // Ephemeral follow-up visible only to the user who clicked/ran the command
-const followup = (env: Env, token: string, content: string) =>
-  discordFetch(env, `/webhooks/${appId(env)}/${token}`, {
+const followup = (env: Env, app: string, token: string, content: string) =>
+  discordFetch(env, `/webhooks/${app}/${token}`, {
     method: 'POST',
     body: JSON.stringify({ content, flags: 64 }),
   })
 
-const safeFollowup = async (env: Env, token: string, content: string) => {
-  try { await followup(env, token, content) } catch (e) { console.error('Followup failed:', e) }
+const safeFollowup = async (env: Env, app: string, token: string, content: string) => {
+  try { await followup(env, app, token, content) } catch (e) { console.error('Followup failed:', e) }
 }
 
-const safeEditOriginal = async (env: Env, token: string, content: string) => {
-  try { await editOriginal(env, token, { content, components: [] }) } catch (e) { console.error('Edit original failed:', e) }
+const safeEditOriginal = async (env: Env, app: string, token: string, content: string) => {
+  try { await editOriginal(env, app, token, { content, components: [] }) } catch (e) { console.error('Edit original failed:', e) }
 }
 
 // Check the clicking user has the admin role in this guild
@@ -89,26 +93,44 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
   const userId = interaction.member?.user?.id
   const token = interaction.token
   const channelId = interaction.channel_id
+  const app = whAppId(interaction, env)
 
   // "Close ticket" on a ticket message → ephemeral confirm prompt
   if (customId === 'ticket_close') {
-    if (!guildId || !userId) return reply('This can only be used inside the server.')
-    if (!(await isAdmin(env, guildId, userId))) return reply('⛔ You need the admin role to do that.')
-    return reply('Close this ticket? This will **delete the channel**.', true, {
-      components: [{
-        type: 1,
-        components: [
-          { type: 2, style: 4, label: 'Yes, close ticket', custom_id: 'ticket_confirm' },
-          { type: 2, style: 2, label: 'Cancel', custom_id: 'ticket_cancel' },
-        ],
-      }],
-    })
+    const deferred = deferEphemeral()
+    const work = async () => {
+      try {
+        if (!guildId || !userId) {
+          await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
+          return
+        }
+        if (!(await isAdmin(env, guildId, userId))) {
+          await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        await editOriginal(env, app, token, {
+          content: 'Close this ticket? This will **delete the channel**.',
+          components: [{
+            type: 1,
+            components: [
+              { type: 2, style: 4, label: 'Yes, close ticket', custom_id: 'ticket_confirm' },
+              { type: 2, style: 2, label: 'Cancel', custom_id: 'ticket_cancel' },
+            ],
+          }],
+        })
+      } catch (e) {
+        console.error('ticket_close failed:', e)
+        await safeEditOriginal(env, app, token, 'Something went wrong.')
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
   }
 
   // Confirm/cancel buttons live on that ephemeral message
   if (customId === 'ticket_cancel') {
     const deferred = deferEphemeral()
-    const work = async () => { await safeEditOriginal(env, token, 'Cancelled — ticket stays open.') }
+    const work = async () => { await safeEditOriginal(env, app, token, 'Cancelled — ticket stays open.') }
     if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
     return deferred
   }
@@ -117,28 +139,28 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
     const work = async () => {
       try {
         if (guildId && userId && !(await isAdmin(env, guildId, userId))) {
-          await safeEditOriginal(env, token, '⛔ You need the admin role to do that.')
+          await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
           return
         }
-        if (!channelId) { await safeEditOriginal(env, token, 'Could not determine the channel.'); return }
-        await safeEditOriginal(env, token, '✅ Ticket closed.')
+        if (!channelId) { await safeEditOriginal(env, app, token, 'Could not determine the channel.'); return }
+        await safeEditOriginal(env, app, token, '✅ Ticket closed.')
         await discordFetch(env, `/channels/${channelId}`, { method: 'DELETE' })
       } catch (e) {
         console.error('Ticket close failed:', e)
-        await safeEditOriginal(env, token, `⚠️ Failed to close ticket: ${e instanceof Error ? e.message : e}`)
+        await safeEditOriginal(env, app, token, `⚠️ Failed to close ticket: ${e instanceof Error ? e.message : e}`)
       }
     }
     if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
     return deferred
   }
 
-  // /grants paging + revoke buttons
-  if (customId.startsWith('grants_page:') || customId.startsWith('grant_revoke:')) {
+  // /grants paging + revoke/activate buttons
+  if (customId.startsWith('grants_page:') || customId.startsWith('grant_revoke:') || customId.startsWith('grant_toggle:')) {
     const deferred = json({ type: 5 }) // DEFERRED_UPDATE_MESSAGE — edits the /grants message
     const work = async () => {
       try {
         if (!guildId || !userId || !(await isAdmin(env, guildId, userId))) {
-          await safeFollowup(env, token, '⛔ You need the admin role to do that.')
+          await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
           return
         }
         let page = 0
@@ -146,18 +168,28 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
           page = parseInt(customId.split(':')[1], 10) || 0
         } else {
           const [, idStr, pageStr] = customId.split(':')
-          const revokeResult = await revokeGrant(env, Number(idStr))
           page = parseInt(pageStr, 10) || 0
-          if (!revokeResult.ok) {
-            await safeFollowup(env, token, `⚠️ ${revokeResult.error || 'Revoke failed'}`)
-            return
+          if (customId.startsWith('grant_toggle:')) {
+            const grant: any = await env.DB.prepare('SELECT disabled FROM grants WHERE id = ?').bind(Number(idStr)).first()
+            if (!grant) { await safeFollowup(env, app, token, '⚠️ Grant not found'); return }
+            const toggleResult = await setGrantDisabled(env, Number(idStr), !grant.disabled)
+            if (!toggleResult.ok) {
+              await safeFollowup(env, app, token, `⚠️ ${toggleResult.error || 'Toggle failed'}`)
+              return
+            }
+          } else {
+            const revokeResult = await revokeGrant(env, Number(idStr))
+            if (!revokeResult.ok) {
+              await safeFollowup(env, app, token, `⚠️ ${revokeResult.error || 'Revoke failed'}`)
+              return
+            }
           }
         }
         const view = await buildGrantsView(env, page)
-        await editOriginal(env, token, view)
+        await editOriginal(env, app, token, view)
       } catch (e) {
         console.error('Grants interaction failed:', e)
-        await safeFollowup(env, token, 'Something went wrong.')
+        await safeFollowup(env, app, token, 'Something went wrong.')
       }
     }
     if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
@@ -176,11 +208,11 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
   const work = async () => {
     try {
       if (!guildId || !userId) {
-        await safeEditOriginal(env, token, 'This can only be used inside the server.')
+        await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
         return
       }
       if (!(await isAdmin(env, guildId, userId))) {
-        await safeFollowup(env, token, '⛔ You need the admin role to do that.')
+        await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
         return
       }
 
@@ -191,12 +223,12 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         : await updateOrderStatus(env, orderId, status, origin)
 
       if (!result.ok) {
-        await safeEditOriginal(env, token, `⚠️ ${result.error || 'Failed'}`)
+        await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`)
       } else if (result.already) {
-        await safeEditOriginal(env, token, `ℹ️ Order was already **${result.status}**.`)
+        await safeEditOriginal(env, app, token, `ℹ️ Order was already **${result.status}**.`)
       } else {
         const label = status === 'paid' ? '✅ Accepted — order paid' : '❌ Rejected — order cancelled'
-        await safeEditOriginal(env, token, label)
+        await safeEditOriginal(env, app, token, label)
       }
 
       // Surface partial failures (ticket/role) to the admin only
@@ -204,10 +236,10 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         (result as any).ticketError && `Ticket creation failed: ${(result as any).ticketError}`,
         (result as any).grantError && `Role grant failed: ${(result as any).grantError}`,
       ].filter(Boolean)
-      if (problems.length) await safeFollowup(env, token, '⚠️ ' + problems.join('\n'))
+      if (problems.length) await safeFollowup(env, app, token, '⚠️ ' + problems.join('\n'))
     } catch (e) {
       console.error('Button handling failed:', e)
-      await safeFollowup(env, token, 'Something went wrong processing that.')
+      await safeFollowup(env, app, token, 'Something went wrong processing that.')
     }
   }
 
@@ -244,6 +276,7 @@ const handleAutocomplete = async (env: Env, interaction: any) => {
 
 const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
   const token = interaction.token
+  const app = whAppId(interaction, env)
 
   // Defer ephemerally, then run the grant in the background
   const deferred = json({ type: 6, data: { flags: 64 } }) // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE (ephemeral)
@@ -253,11 +286,11 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
     const userId = interaction.member?.user?.id
     try {
       if (!guildId || !userId) {
-        await safeEditOriginal(env, token, 'This can only be used inside the server.')
+        await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
         return
       }
       if (!(await isAdmin(env, guildId, userId))) {
-        await safeEditOriginal(env, token, '⛔ You need the admin role to do that.')
+        await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
         return
       }
 
@@ -271,26 +304,26 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
       const unit = get('unit') || undefined
 
       if (!memberId || !planId) {
-        await safeEditOriginal(env, token, 'Missing member or plan.')
+        await safeEditOriginal(env, app, token, 'Missing member or plan.')
         return
       }
 
       const result = await grantAccess(env, { memberId, memberName, planId, amount, unit })
       if (!result.ok) {
-        await safeEditOriginal(env, token, `⚠️ ${result.error}`)
+        await safeEditOriginal(env, app, token, `⚠️ ${result.error}`)
         return
       }
 
       const until = `<t:${result.expiresAt}:F>`
       await safeEditOriginal(
-        env, token,
+        env, app, token,
         result.extended
           ? `♻️ Extended **${result.productName} — ${result.planLabel}** for <@${memberId}> until ${until}`
           : `✅ Gave **${result.productName} — ${result.planLabel}** to <@${memberId}> until ${until}`
       )
     } catch (e) {
       console.error('giveaccess failed:', e)
-      await safeEditOriginal(env, token, 'Something went wrong processing that.')
+      await safeEditOriginal(env, app, token, 'Something went wrong processing that.')
     }
   }
 
@@ -301,6 +334,7 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
 
 const handleGrants = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
   const token = interaction.token
+  const app = whAppId(interaction, env)
   const deferred = deferEphemeral()
 
   const work = async () => {
@@ -308,18 +342,18 @@ const handleGrants = async (env: Env, interaction: any, ctx?: ExecutionContext) 
     const userId = interaction.member?.user?.id
     try {
       if (!guildId || !userId) {
-        await safeEditOriginal(env, token, 'This can only be used inside the server.')
+        await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
         return
       }
       if (!(await isAdmin(env, guildId, userId))) {
-        await safeEditOriginal(env, token, '⛔ You need the admin role to do that.')
+        await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
         return
       }
       const view = await buildGrantsView(env, 0)
-      await editOriginal(env, token, view)
+      await editOriginal(env, app, token, view)
     } catch (e) {
       console.error('/grants failed:', e)
-      await safeEditOriginal(env, token, 'Something went wrong.')
+      await safeEditOriginal(env, app, token, 'Something went wrong.')
     }
   }
 

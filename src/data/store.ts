@@ -140,6 +140,8 @@ export const adminRegisterCommands = () =>
 export const adminGrants = () => adminApi('grants')
 export const adminRevokeGrant = (id: number) =>
   adminApi('grants', { method: 'POST', body: JSON.stringify({ id }) })
+export const adminToggleGrant = (id: number) =>
+  adminApi('grants', { method: 'POST', body: JSON.stringify({ id, grant_action: 'toggle' }) })
 export const adminSetStock = (plan_id: number, stock: number) =>
   adminApi('stock', { method: 'POST', body: JSON.stringify({ plan_id, stock }) })
 export const adminOrders = () => adminApi('orders')

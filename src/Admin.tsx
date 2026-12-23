@@ -3,7 +3,7 @@ import {
   getAdminToken, setAdminToken, clearAdminToken,
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
-  adminGrants, adminRevokeGrant, adminRegisterCommands,
+  adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
   adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
@@ -21,7 +21,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [grants, setGrants] = useState<any[]>([])
   const [botStatus, setBotStatus] = useState<any>(null)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
-  const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'expired' | 'revoked'>('all')
+  const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'expired' | 'revoked'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
 
@@ -194,6 +194,16 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       setMsg('Registration failed: ' + e.message)
     } finally {
       setRegistering(false)
+    }
+  }
+
+  const toggleGrant = async (g: any) => {
+    try {
+      await adminToggleGrant(g.id)
+      setMsg(g.disabled ? 'Grant reactivated — role restored' : 'Grant deactivated — role removed')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
     }
   }
 
@@ -637,14 +647,14 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
         )}
 
         {tab === 'grants' && (() => {
-          const grantStatus = (g: any) => (g.active ? 'active' : g.revoked ? 'revoked' : 'expired')
+          const grantStatus = (g: any) => (g.active ? 'active' : g.disabled ? 'inactive' : g.revoked ? 'revoked' : 'expired')
           const visibleGrants = grants.filter((g: any) => grantFilter === 'all' || grantStatus(g) === grantFilter)
           return (
           <div className="space-y-4">
             <div className="flex justify-between items-center flex-wrap gap-3">
               <h2 className="text-xl font-bold">Access Grants ({grants.filter(g => g.active).length} active)</h2>
               <div className="flex gap-2">
-                {(['all', 'active', 'expired', 'revoked'] as const).map((f) => (
+                {(['all', 'active', 'inactive', 'expired', 'revoked'] as const).map((f) => (
                   <button key={f} className={`btn py-2 px-3 text-sm ${grantFilter === f ? '' : 'btn-outline'}`} onClick={() => setGrantFilter(f)}>
                     {f[0].toUpperCase() + f.slice(1)}
                   </button>
@@ -675,11 +685,16 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => setGrantFilter(grantStatus(g))}
-                          title="Click to filter by this status"
-                          className={`text-xs font-semibold px-2 py-1 rounded cursor-pointer ${g.active ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}
+                          onClick={() => toggleGrant(g)}
+                          disabled={g.revoked || (!g.active && !g.disabled && g.expires_at * 1000 <= Date.now())}
+                          title={g.disabled ? 'Inactive — click to reactivate' : 'Active — click to deactivate'}
+                          className={`text-xs font-semibold px-2 py-1 rounded cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                            g.active ? 'bg-green-500/20 text-green-400'
+                            : g.disabled ? 'bg-yellow-500/20 text-yellow-400'
+                            : 'bg-red-500/20 text-red-400'
+                          }`}
                         >
-                          {g.active ? 'Active' : g.revoked ? 'Revoked' : 'Expired'}
+                          {g.active ? 'Active' : g.disabled ? 'Inactive' : g.revoked ? 'Revoked' : 'Expired'}
                         </button>
                         {g.active && (
                           <button className="text-xs text-red-400 hover:underline" onClick={() => revokeGrant(g.id)}>Revoke</button>

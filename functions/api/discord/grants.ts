@@ -92,7 +92,7 @@ export const revokeGrant = async (env: Env, grantId: number) => {
 
   // Only remove the role if no OTHER active grant still needs it
   const stillNeeded: any = await env.DB.prepare(
-    `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND expires_at > ? AND id != ?`
+    `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ? AND id != ?`
   ).bind(grant.member_id, grant.role_id, Math.floor(Date.now() / 1000), grantId).first()
 
   if (s.guildId && grant.role_id && !(stillNeeded?.c > 0)) {
@@ -101,6 +101,38 @@ export const revokeGrant = async (env: Env, grantId: number) => {
     } catch (e) {
       console.error('Role removal failed:', e)
     }
+  }
+  return { ok: true }
+}
+
+// Pause/resume a grant. Disabling removes the Discord role (unless another
+// active grant needs it); enabling gives it back. Shared by admin panel and /grants.
+export const setGrantDisabled = async (env: Env, grantId: number, disabled: boolean) => {
+  const grant: any = await env.DB.prepare('SELECT * FROM grants WHERE id = ?').bind(grantId).first()
+  if (!grant) return { ok: false, error: 'Grant not found' }
+  if (grant.revoked) return { ok: false, error: 'Grant is revoked' }
+  if (!!grant.disabled === disabled) return { ok: true, already: true }
+
+  const s = await getDiscordSettings(env)
+  const now = Math.floor(Date.now() / 1000)
+  await env.DB.prepare('UPDATE grants SET disabled = ? WHERE id = ?').bind(disabled ? 1 : 0, grantId).run()
+
+  if (!s.guildId || !grant.role_id) return { ok: true }
+
+  try {
+    if (disabled) {
+      const stillNeeded: any = await env.DB.prepare(
+        `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ? AND id != ?`
+      ).bind(grant.member_id, grant.role_id, now, grantId).first()
+      if (!(stillNeeded?.c > 0)) {
+        await discordFetch(env, `/guilds/${s.guildId}/members/${grant.member_id}/roles/${grant.role_id}`, { method: 'DELETE' })
+      }
+    } else {
+      await discordFetch(env, `/guilds/${s.guildId}/members/${grant.member_id}/roles/${grant.role_id}`, { method: 'PUT' })
+    }
+  } catch (e) {
+    console.error('Grant role sync failed:', e)
+    return { ok: false, error: `Saved but Discord role update failed: ${e instanceof Error ? e.message : e}` }
   }
   return { ok: true }
 }
@@ -121,7 +153,7 @@ export const runGrantExpiry = async (env: Env) => {
     try {
       // Don't strip the role while another active grant uses it
       const stillNeeded: any = await env.DB.prepare(
-        `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND expires_at > ? AND id != ?`
+        `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ? AND id != ?`
       ).bind(grant.member_id, grant.role_id, now, grant.id).first()
 
       if (s.guildId && grant.role_id && !(stillNeeded?.c > 0)) {
@@ -187,7 +219,7 @@ export const buildGrantsView = async (env: Env, page = 0) => {
   const now = Math.floor(Date.now() / 1000)
   const all = rows.results.map((g: any) => ({
     ...g,
-    status: g.revoked ? 'Revoked' : g.expires_at > now ? 'Active' : 'Expired',
+    status: g.revoked ? 'Revoked' : g.disabled ? 'Inactive' : g.expires_at > now ? 'Active' : 'Expired',
   }))
   const pages = Math.max(1, Math.ceil(all.length / GRANTS_PAGE_SIZE))
   page = Math.min(Math.max(0, page), pages - 1)
@@ -202,15 +234,21 @@ export const buildGrantsView = async (env: Env, page = 0) => {
     : '**Access Grants**\n\nNo grants yet.'
 
   const components: any[] = []
-  const revokeButtons = items
-    .filter((g: any) => g.status === 'Active')
-    .map((g: any) => ({
-      type: 2, style: 4,
-      label: `Revoke #${g.id}`.slice(0, 80),
-      custom_id: `grant_revoke:${g.id}:${page}`,
-    }))
-  for (let i = 0; i < revokeButtons.length; i += 5) {
-    components.push({ type: 1, components: revokeButtons.slice(i, i + 5) })
+  const actionButtons = items
+    .filter((g: any) => g.status === 'Active' || g.status === 'Inactive')
+    .map((g: any) => g.status === 'Active'
+      ? {
+          type: 2, style: 4,
+          label: `Revoke #${g.id}`.slice(0, 80),
+          custom_id: `grant_revoke:${g.id}:${page}`,
+        }
+      : {
+          type: 2, style: 3,
+          label: `Activate #${g.id}`.slice(0, 80),
+          custom_id: `grant_toggle:${g.id}:${page}`,
+        })
+  for (let i = 0; i < actionButtons.length; i += 5) {
+    components.push({ type: 1, components: actionButtons.slice(i, i + 5) })
   }
   components.push({
     type: 1,

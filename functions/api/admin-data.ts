@@ -1,6 +1,6 @@
 import type { Env } from '../../types/env'
 import { updateOrderStatus, discordFetch, getDiscordSettings } from './discord/lib'
-import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND, GRANTS_COMMAND } from './discord/grants'
+import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND, GRANTS_COMMAND, setGrantDisabled } from './discord/grants'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -258,15 +258,23 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           plan: g.resolved_plan || g.plan_label,
           role_id: g.role_id,
           expires_at: g.expires_at,
-          active: !g.revoked && g.expires_at > now,
+          active: !g.revoked && !g.disabled && g.expires_at > now,
+          disabled: !!g.disabled,
           revoked: !!g.revoked,
         })),
       })
     }
     if (action === 'grants' && method === 'POST') {
       const body: any = await request.json()
-      const { id } = body
+      const { id, grant_action } = body
       if (!id) return json({ error: 'id required' }, 400)
+      if (grant_action === 'toggle') {
+        const grant = await env.DB.prepare('SELECT disabled FROM grants WHERE id = ?').bind(Number(id)).first<any>()
+        if (!grant) return json({ error: 'Grant not found' }, 404)
+        const result = await setGrantDisabled(env, Number(id), !grant.disabled)
+        if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
+        return json({ success: true })
+      }
       const result = await revokeGrant(env, Number(id))
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
       return json({ success: true })
