@@ -26,7 +26,7 @@ export const planDurationSeconds = (plan: any): number => {
 // Never duplicates: an active grant for the same member+plan is extended.
 export const grantAccess = async (
   env: Env,
-  opts: { memberId: string; memberName?: string; planId: number; amount?: number; unit?: string; orderId?: string }
+  opts: { memberId: string; memberName?: string; planId: number; amount?: number; unit?: string; orderId?: string; skipRole?: boolean }
 ) => {
   const s = await getDiscordSettings(env)
   if (!s.guildId) return { ok: false, error: 'Discord server not configured' }
@@ -65,7 +65,11 @@ export const grantAccess = async (
     ).bind(opts.memberId, opts.memberName || null, plan.product_id, plan.product_name, opts.planId, plan.label, roleId, opts.orderId || null, now, expiresAt).run()
   }
 
-  // Give the role (idempotent — Discord ignores duplicates)
+  // Give the role (idempotent — Discord ignores duplicates).
+  // skipRole: caller assigns it later via assignSubscriptionRole (fast interaction path)
+  if (opts.skipRole) {
+    return { ok: true, extended: !!existing, expiresAt, planLabel: plan.label, productName: plan.product_name, rolePending: true }
+  }
   try {
     await discordFetch(env, `/guilds/${s.guildId}/members/${opts.memberId}/roles/${roleId}`, { method: 'PUT' })
   } catch (e) {
@@ -78,6 +82,18 @@ export const grantAccess = async (
     expiresAt,
     planLabel: plan.label,
     productName: plan.product_name,
+  }
+}
+
+// Assign the subscription role to a member — used after a fast grant save.
+export const assignSubscriptionRole = async (env: Env, memberId: string) => {
+  const s = await getDiscordSettings(env)
+  if (!s.guildId || !s.subscriptionRoleId) return { ok: false, error: 'Discord role not configured' }
+  try {
+    await discordFetch(env, `/guilds/${s.guildId}/members/${memberId}/roles/${s.subscriptionRoleId}`, { method: 'PUT' })
+    return { ok: true }
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
   }
 }
 

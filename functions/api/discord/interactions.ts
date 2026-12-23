@@ -1,6 +1,6 @@
 import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus } from './lib'
-import { grantAccess, ensureCommandsRegistered, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled } from './grants'
+import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole } from './grants'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -274,92 +274,82 @@ const handleAutocomplete = async (env: Env, interaction: any) => {
   })
 }
 
+// /giveaccess — save the grant (D1 only), reply immediately, then assign
+// the Discord role in the background and edit the reply with the outcome.
 const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
-  const token = interaction.token
   const app = whAppId(interaction, env)
+  const token = interaction.token
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
 
-  // Defer ephemerally, then run the grant in the background
-  const deferred = json({ type: 6, data: { flags: 64 } }) // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE (ephemeral)
-
-  const work = async () => {
-    const guildId = interaction.guild_id
-    const userId = interaction.member?.user?.id
-    try {
-      if (!guildId || !userId) {
-        await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
-        return
-      }
-      if (!(await isAdmin(env, guildId, userId))) {
-        await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
-        return
-      }
-
-      const opts = interaction.data?.options || []
-      const get = (name: string) => opts.find((o: any) => o.name === name)?.value
-      const member = opts.find((o: any) => o.name === 'member')
-      const memberId = member?.user?.id || member?.value
-      const memberName = member?.user?.username || member?.user?.global_name
-      const planId = Number(get('plan'))
-      const amount = get('duration') != null ? Number(get('duration')) : undefined
-      const unit = get('unit') || undefined
-
-      if (!memberId || !planId) {
-        await safeEditOriginal(env, app, token, 'Missing member or plan.')
-        return
-      }
-
-      const result = await grantAccess(env, { memberId, memberName, planId, amount, unit })
-      if (!result.ok) {
-        await safeEditOriginal(env, app, token, `⚠️ ${result.error}`)
-        return
-      }
-
-      const until = `<t:${result.expiresAt}:F>`
-      await safeEditOriginal(
-        env, app, token,
-        result.extended
-          ? `♻️ Extended **${result.productName} — ${result.planLabel}** for <@${memberId}> until ${until}`
-          : `✅ Gave **${result.productName} — ${result.planLabel}** to <@${memberId}> until ${until}`
-      )
-    } catch (e) {
-      console.error('giveaccess failed:', e)
-      await safeEditOriginal(env, app, token, 'Something went wrong processing that.')
+  try {
+    if (!guildId || !userId) return reply('This can only be used inside the server.')
+    if (!(await isAdmin(env, guildId, userId))) {
+      return reply('⛔ You need the admin role to do that.')
     }
-  }
 
-  if (ctx?.waitUntil) ctx.waitUntil(work())
-  else await work()
-  return deferred
+    const opts = interaction.data?.options || []
+    const get = (name: string) => opts.find((o: any) => o.name === name)?.value
+    const member = opts.find((o: any) => o.name === 'member')
+    const memberId = member?.user?.id || member?.value
+    const memberName = member?.user?.username || member?.user?.global_name
+    const planId = Number(get('plan'))
+    const amount = get('duration') != null ? Number(get('duration')) : undefined
+    const unit = get('unit') || undefined
+
+    if (!memberId || !planId) return reply('Missing member or plan.')
+
+    // D1-only grant save — fast, safe to await before responding
+    const result = await grantAccess(env, { memberId, memberName, planId, amount, unit, skipRole: true })
+    if (!result.ok) return reply(`⚠️ ${result.error}`)
+
+    const until = `<t:${result.expiresAt}:F>`
+    const baseMsg = result.extended
+      ? `♻️ Extended **${result.productName} — ${result.planLabel}** for <@${memberId}> until ${until}`
+      : `✅ Gave **${result.productName} — ${result.planLabel}** to <@${memberId}> until ${until}`
+
+    // Respond NOW, assign the role in the background, then edit the reply
+    const response = json({
+      type: 4,
+      data: { content: `${baseMsg}\n_Role assignment in progress..._`, flags: 64 },
+    })
+
+    const finish = async () => {
+      const role = await assignSubscriptionRole(env, memberId)
+      const final = role.ok ? baseMsg : `⚠️ ${baseMsg}\nRole assignment failed: ${role.error}`
+      try {
+        await editOriginal(env, app, token, { content: final })
+      } catch (e) {
+        console.error('giveaccess followup edit failed:', e)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(finish())
+    else await finish()
+    return response
+  } catch (e) {
+    console.error('giveaccess failed:', e)
+    return reply('Something went wrong processing that.')
+  }
 }
 
-const handleGrants = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
-  const token = interaction.token
-  const app = whAppId(interaction, env)
-  const deferred = deferEphemeral()
-
-  const work = async () => {
-    const guildId = interaction.guild_id
-    const userId = interaction.member?.user?.id
-    try {
-      if (!guildId || !userId) {
-        await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
-        return
-      }
-      if (!(await isAdmin(env, guildId, userId))) {
-        await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
-        return
-      }
-      const view = await buildGrantsView(env, 0)
-      await editOriginal(env, app, token, view)
-    } catch (e) {
-      console.error('/grants failed:', e)
-      await safeEditOriginal(env, app, token, 'Something went wrong.')
+// /grants — fast D1 query, direct ephemeral reply. No defer needed.
+const handleGrants = async (env: Env, interaction: any) => {
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
+  try {
+    if (!guildId || !userId) return reply('This can only be used inside the server.')
+    if (!(await isAdmin(env, guildId, userId))) {
+      return reply('⛔ You need the admin role to do that.')
     }
+    const view = await buildGrantsView(env, 0)
+    return json({
+      type: 4,
+      data: { content: view.content, components: view.components, flags: 64 },
+    })
+  } catch (e) {
+    console.error('/grants failed:', e)
+    return reply('Something went wrong.')
   }
-
-  if (ctx?.waitUntil) ctx.waitUntil(work())
-  else await work()
-  return deferred
 }
 
 export async function onRequestPost({ request, env, ctx }: { request: Request; env: Env; ctx?: ExecutionContext }) {
@@ -383,34 +373,31 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
     return json({ error: 'Bad payload' }, 400)
   }
 
-  // Register commands in the background — never block the interaction response
-  const reg = ensureCommandsRegistered(env)
-  if (ctx?.waitUntil) ctx.waitUntil(reg)
-  else reg.catch((e) => console.error('Command registration failed:', e))
-
+  const t0 = Date.now()
   console.log(`Interaction received: type=${interaction.type} name=${interaction.data?.name || '-'} custom_id=${interaction.data?.custom_id || '-'}`)
 
   try {
+    let res: Response
     // PING
-    if (interaction.type === 1) return json({ type: 1 })
-
+    if (interaction.type === 1) {
+      res = json({ type: 1 })
     // Slash command autocomplete
-    if (interaction.type === 4) return handleAutocomplete(env, interaction)
-
+    } else if (interaction.type === 4) {
+      res = await handleAutocomplete(env, interaction)
     // APPLICATION_COMMAND
-    if (interaction.type === 2) {
+    } else if (interaction.type === 2) {
       const name = interaction.data?.name
-      if (name === 'giveaccess') return handleGiveAccess(env, interaction, ctx)
-      if (name === 'grants') return handleGrants(env, interaction, ctx)
-      return reply('Unknown command.')
-    }
-
+      if (name === 'giveaccess') res = await handleGiveAccess(env, interaction, ctx)
+      else if (name === 'grants') res = await handleGrants(env, interaction)
+      else res = reply('Unknown command.')
     // MESSAGE_COMPONENT (buttons)
-    if (interaction.type === 3) {
-      return handleButton(env, interaction, request, ctx)
+    } else if (interaction.type === 3) {
+      res = await handleButton(env, interaction, request, ctx)
+    } else {
+      res = json({ error: 'Unhandled interaction type' }, 400)
     }
-
-    return json({ error: 'Unhandled interaction type' }, 400)
+    console.log(`Interaction responded in ${Date.now() - t0}ms (type=${interaction.type} name=${interaction.data?.name || interaction.data?.custom_id || '-'})`)
+    return res
   } catch (e) {
     console.error('Interaction error:', e)
     return reply('Something went wrong processing that.')
