@@ -1,6 +1,6 @@
 import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus } from './lib'
-import { grantAccess, ensureCommandsRegistered, acceptOrderWithGrant } from './grants'
+import { grantAccess, ensureCommandsRegistered, acceptOrderWithGrant, revokeGrant, buildGrantsView } from './grants'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -80,15 +80,95 @@ const isAdmin = async (env: Env, guildId: string, userId: string) => {
   }
 }
 
+// Defer a component interaction as an ephemeral message update (type 6 + flags 64)
+const deferEphemeral = () => json({ type: 6, data: { flags: 64 } })
+
 const handleButton = async (env: Env, interaction: any, request: Request, ctx?: ExecutionContext) => {
   const customId: string = interaction.data?.custom_id || ''
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
+  const token = interaction.token
+  const channelId = interaction.channel_id
+
+  // "Close ticket" on a ticket message → ephemeral confirm prompt
+  if (customId === 'ticket_close') {
+    if (!guildId || !userId) return reply('This can only be used inside the server.')
+    if (!(await isAdmin(env, guildId, userId))) return reply('⛔ You need the admin role to do that.')
+    return reply('Close this ticket? This will **delete the channel**.', true, {
+      components: [{
+        type: 1,
+        components: [
+          { type: 2, style: 4, label: 'Yes, close ticket', custom_id: 'ticket_confirm' },
+          { type: 2, style: 2, label: 'Cancel', custom_id: 'ticket_cancel' },
+        ],
+      }],
+    })
+  }
+
+  // Confirm/cancel buttons live on that ephemeral message
+  if (customId === 'ticket_cancel') {
+    const deferred = deferEphemeral()
+    const work = async () => { await safeEditOriginal(env, token, 'Cancelled — ticket stays open.') }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+  if (customId === 'ticket_confirm') {
+    const deferred = deferEphemeral()
+    const work = async () => {
+      try {
+        if (guildId && userId && !(await isAdmin(env, guildId, userId))) {
+          await safeEditOriginal(env, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        if (!channelId) { await safeEditOriginal(env, token, 'Could not determine the channel.'); return }
+        await safeEditOriginal(env, token, '✅ Ticket closed.')
+        await discordFetch(env, `/channels/${channelId}`, { method: 'DELETE' })
+      } catch (e) {
+        console.error('Ticket close failed:', e)
+        await safeEditOriginal(env, token, `⚠️ Failed to close ticket: ${e instanceof Error ? e.message : e}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // /grants paging + revoke buttons
+  if (customId.startsWith('grants_page:') || customId.startsWith('grant_revoke:')) {
+    const deferred = json({ type: 5 }) // DEFERRED_UPDATE_MESSAGE — edits the /grants message
+    const work = async () => {
+      try {
+        if (!guildId || !userId || !(await isAdmin(env, guildId, userId))) {
+          await safeFollowup(env, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        let page = 0
+        if (customId.startsWith('grants_page:')) {
+          page = parseInt(customId.split(':')[1], 10) || 0
+        } else {
+          const [, idStr, pageStr] = customId.split(':')
+          const revokeResult = await revokeGrant(env, Number(idStr))
+          page = parseInt(pageStr, 10) || 0
+          if (!revokeResult.ok) {
+            await safeFollowup(env, token, `⚠️ ${revokeResult.error || 'Revoke failed'}`)
+            return
+          }
+        }
+        const view = await buildGrantsView(env, page)
+        await editOriginal(env, token, view)
+      } catch (e) {
+        console.error('Grants interaction failed:', e)
+        await safeFollowup(env, token, 'Something went wrong.')
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // Accept / Reject order buttons
   const m = customId.match(/^order_(accept|reject):(.+)$/)
   if (!m) return reply('Unknown action.')
 
   const [, action, orderId] = m
-  const guildId = interaction.guild_id
-  const userId = interaction.member?.user?.id
-  const token = interaction.token
 
   // Defer as an updated message immediately, then work in the background
   const deferred = json({ type: 5 }) // DEFERRED_UPDATE_MESSAGE
@@ -219,6 +299,35 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
   return deferred
 }
 
+const handleGrants = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
+  const token = interaction.token
+  const deferred = deferEphemeral()
+
+  const work = async () => {
+    const guildId = interaction.guild_id
+    const userId = interaction.member?.user?.id
+    try {
+      if (!guildId || !userId) {
+        await safeEditOriginal(env, token, 'This can only be used inside the server.')
+        return
+      }
+      if (!(await isAdmin(env, guildId, userId))) {
+        await safeEditOriginal(env, token, '⛔ You need the admin role to do that.')
+        return
+      }
+      const view = await buildGrantsView(env, 0)
+      await editOriginal(env, token, view)
+    } catch (e) {
+      console.error('/grants failed:', e)
+      await safeEditOriginal(env, token, 'Something went wrong.')
+    }
+  }
+
+  if (ctx?.waitUntil) ctx.waitUntil(work())
+  else await work()
+  return deferred
+}
+
 export async function onRequestPost({ request, env, ctx }: { request: Request; env: Env; ctx?: ExecutionContext }) {
   const signature = request.headers.get('x-signature-ed25519') || ''
   const timestamp = request.headers.get('x-signature-timestamp') || ''
@@ -235,7 +344,10 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
     return json({ error: 'Bad payload' }, 400)
   }
 
-  await ensureCommandsRegistered(env)
+  // Register commands in the background — never block the interaction response
+  const reg = ensureCommandsRegistered(env)
+  if (ctx?.waitUntil) ctx.waitUntil(reg)
+  else reg.catch((e) => console.error('Command registration failed:', e))
 
   try {
     // PING
@@ -248,6 +360,7 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
     if (interaction.type === 2) {
       const name = interaction.data?.name
       if (name === 'giveaccess') return handleGiveAccess(env, interaction, ctx)
+      if (name === 'grants') return handleGrants(env, interaction, ctx)
       return reply('Unknown command.')
     }
 

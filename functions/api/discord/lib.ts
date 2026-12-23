@@ -230,6 +230,10 @@ export const createTicketForOrder = async (env: Env, order: any, origin?: string
     method: 'POST',
     body: JSON.stringify({
       embeds: [orderEmbed(order, { status: '✅ Paid', proofUrl: proofUrl?.startsWith('http') ? proofUrl : undefined })],
+      components: [{
+        type: 1,
+        components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }],
+      }],
       // Never echo customer input or codes — delivery is manual
       allowed_mentions: { parse: [] },
     }),

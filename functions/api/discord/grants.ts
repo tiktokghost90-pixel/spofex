@@ -164,6 +164,65 @@ export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: s
   return result
 }
 
+// ---------- /grants command (admin-only list with revoke) ----------
+
+export const GRANTS_PAGE_SIZE = 8
+
+export const GRANTS_COMMAND = {
+  type: 1,
+  name: 'grants',
+  description: 'List access grants (admin only)',
+}
+
+// Builds the ephemeral /grants message: content + components (revoke + paging).
+export const buildGrantsView = async (env: Env, page = 0) => {
+  const rows = await env.DB.prepare(
+    `SELECT g.*, COALESCE(g.product_name, p.name) AS rp, COALESCE(g.plan_label, pl.label) AS rpl
+     FROM grants g
+     LEFT JOIN plans pl ON g.plan_id = pl.id
+     LEFT JOIN products p ON g.product_id = p.id
+     ORDER BY g.created_at DESC LIMIT 300`
+  ).all<any>()
+
+  const now = Math.floor(Date.now() / 1000)
+  const all = rows.results.map((g: any) => ({
+    ...g,
+    status: g.revoked ? 'Revoked' : g.expires_at > now ? 'Active' : 'Expired',
+  }))
+  const pages = Math.max(1, Math.ceil(all.length / GRANTS_PAGE_SIZE))
+  page = Math.min(Math.max(0, page), pages - 1)
+  const items = all.slice(page * GRANTS_PAGE_SIZE, (page + 1) * GRANTS_PAGE_SIZE)
+
+  const who = (g: any) => (g.discord_user ? `${g.discord_user} (<@${g.member_id}>)` : `<@${g.member_id}>`)
+  const lines = items.map((g: any) =>
+    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires <t:${g.expires_at}:R> — **${g.status}**`
+  )
+  const content = items.length
+    ? `**Access Grants** (page ${page + 1}/${pages})\n\n${lines.join('\n')}`
+    : '**Access Grants**\n\nNo grants yet.'
+
+  const components: any[] = []
+  const revokeButtons = items
+    .filter((g: any) => g.status === 'Active')
+    .map((g: any) => ({
+      type: 2, style: 4,
+      label: `Revoke #${g.id}`.slice(0, 80),
+      custom_id: `grant_revoke:${g.id}:${page}`,
+    }))
+  for (let i = 0; i < revokeButtons.length; i += 5) {
+    components.push({ type: 1, components: revokeButtons.slice(i, i + 5) })
+  }
+  components.push({
+    type: 1,
+    components: [
+      { type: 2, style: 2, label: '◀ Prev', custom_id: `grants_page:${page - 1}`, disabled: page <= 0 },
+      { type: 2, style: 2, label: 'Next ▶', custom_id: `grants_page:${page + 1}`, disabled: page >= pages - 1 },
+    ],
+  })
+
+  return { content, components }
+}
+
 // ---------- Slash command registration ----------
 
 export const GIVEACCESS_COMMAND = {
@@ -195,7 +254,7 @@ export const ensureCommandsRegistered = async (env: Env) => {
   try {
     await discordFetch(env, `/applications/${appId}/commands`, {
       method: 'PUT',
-      body: JSON.stringify([GIVEACCESS_COMMAND]),
+      body: JSON.stringify([GIVEACCESS_COMMAND, GRANTS_COMMAND]),
     })
     console.log('Discord slash commands registered')
   } catch (e) {

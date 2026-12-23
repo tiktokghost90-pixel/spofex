@@ -1,6 +1,6 @@
 import type { Env } from '../../types/env'
 import { updateOrderStatus, discordFetch, getDiscordSettings } from './discord/lib'
-import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND } from './discord/grants'
+import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND, GRANTS_COMMAND } from './discord/grants'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -230,7 +230,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         // Guild-scoped commands appear instantly (global commands can take ~1h)
         const result = await discordFetch(env, `/applications/${appId}/guilds/${cfg.guildId}/commands`, {
           method: 'PUT',
-          body: JSON.stringify([GIVEACCESS_COMMAND]),
+          body: JSON.stringify([GIVEACCESS_COMMAND, GRANTS_COMMAND]),
         })
         return json({ success: true, response: result })
       } catch (e: any) {
