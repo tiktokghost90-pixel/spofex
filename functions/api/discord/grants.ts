@@ -9,15 +9,74 @@ const UNIT_SECONDS: Record<string, number> = {
   weeks: 604800,
 }
 
-// Map a plan's stored duration_value + duration_unit to seconds
-export const planDurationSeconds = (plan: any): number => {
+// Sentinel expiry for lifetime plans — treated as "Never expires" everywhere
+// and effectively never reached by the expiry cron.
+export const LIFETIME_EXPIRY = 4102444800 // 2100-01-01 UTC
+
+const addMonthsUtc = (ts: number, months: number) => {
+  const d = new Date(ts * 1000)
+  const day = d.getUTCDate()
+  d.setUTCMonth(d.getUTCMonth() + months)
+  if (d.getUTCDate() !== day) d.setUTCDate(0) // clamp e.g. Jan 31 + 1mo
+  return Math.floor(d.getTime() / 1000)
+}
+
+type DurationSpec =
+  | { kind: 'seconds'; seconds: number }
+  | { kind: 'months'; months: number }
+  | { kind: 'lifetime' }
+  | { kind: 'invalid' }
+
+// Resolve a plan's duration. Explicit units win; 'custom'/unknown units fall
+// back to parsing the plan label ("1 Week", "1 Month", "Lifetime", ...).
+export const resolvePlanDuration = (plan: any): DurationSpec => {
+  const unit = String(plan.duration_unit || '').toLowerCase()
   const value = Number(plan.duration_value) || 0
-  const unit = (plan.duration_unit || 'days').toLowerCase()
-  if (unit === 'hours') return value * UNIT_SECONDS.hours
-  if (unit === 'weeks') return value * UNIT_SECONDS.weeks
-  if (unit === 'months') return value * 30 * UNIT_SECONDS.days
-  if (unit === 'years') return value * 365 * UNIT_SECONDS.days
-  return value * UNIT_SECONDS.days // 'days', 'custom', fallback
+
+  if (value >= 999) return { kind: 'lifetime' }
+  if (value > 0) {
+    if (unit === 'hours') return { kind: 'seconds', seconds: value * UNIT_SECONDS.hours }
+    if (unit === 'days') return { kind: 'seconds', seconds: value * UNIT_SECONDS.days }
+    if (unit === 'weeks') return { kind: 'seconds', seconds: value * UNIT_SECONDS.weeks }
+    if (unit === 'months') return { kind: 'months', months: value }
+    if (unit === 'years') return { kind: 'seconds', seconds: value * 365 * UNIT_SECONDS.days }
+  }
+
+  const label = String(plan.label || plan.plan_label || '')
+  const m = label.match(/(\d+)\s*(hour|day|week|month|year)s?/i)
+  if (m) {
+    const n = parseInt(m[1], 10)
+    const u = m[2].toLowerCase()
+    if (u.startsWith('hour')) return { kind: 'seconds', seconds: n * UNIT_SECONDS.hours }
+    if (u.startsWith('day')) return { kind: 'seconds', seconds: n * UNIT_SECONDS.days }
+    if (u.startsWith('week')) return { kind: 'seconds', seconds: n * UNIT_SECONDS.weeks }
+    if (u.startsWith('month')) return { kind: 'months', months: n }
+    return { kind: 'seconds', seconds: n * 365 * UNIT_SECONDS.days }
+  }
+  if (/lifetime|permanent|perm\b|forever|never/i.test(label)) return { kind: 'lifetime' }
+  if (value > 0) return { kind: 'seconds', seconds: value * UNIT_SECONDS.days }
+  return { kind: 'invalid' }
+}
+
+// Expiry timestamp (unix seconds) for a plan granted at baseTs.
+// Returns null when the plan has no usable duration.
+export const planExpiryAt = (plan: any, baseTs: number): number | null => {
+  const d = resolvePlanDuration(plan)
+  if (d.kind === 'lifetime') return LIFETIME_EXPIRY
+  if (d.kind === 'months') return addMonthsUtc(baseTs, d.months)
+  if (d.kind === 'seconds') return baseTs + d.seconds
+  return null
+}
+
+export const isLifetimeExpiry = (ts?: number | null) => !!ts && ts >= LIFETIME_EXPIRY
+
+// Map a plan's stored duration to seconds (legacy helper — label-aware now)
+export const planDurationSeconds = (plan: any): number => {
+  const d = resolvePlanDuration(plan)
+  if (d.kind === 'lifetime') return LIFETIME_EXPIRY - Math.floor(Date.now() / 1000)
+  if (d.kind === 'months') return 30 * UNIT_SECONDS.days * (d.months || 1)
+  if (d.kind === 'seconds') return d.seconds
+  return 0
 }
 
 // ---------- Core grant logic ----------
@@ -39,13 +98,13 @@ export const grantAccess = async (
   const roleId = s.subscriptionRoleId
 
   const now = Math.floor(Date.now() / 1000)
-  let seconds: number
+  let newExpiry: number | null
   if (opts.amount && opts.amount > 0) {
-    seconds = Math.floor(opts.amount) * (UNIT_SECONDS[opts.unit || 'days'] || UNIT_SECONDS.days)
+    newExpiry = now + Math.floor(opts.amount) * (UNIT_SECONDS[opts.unit || 'days'] || UNIT_SECONDS.days)
   } else {
-    seconds = planDurationSeconds(plan)
+    newExpiry = planExpiryAt(plan, now)
   }
-  if (seconds <= 0) return { ok: false, error: 'Invalid duration' }
+  if (newExpiry == null) return { ok: false, error: 'Plan has no duration' }
 
   // Existing active grant for this member+plan? The role duration is the
   // LONGEST expiry, never the sum: a shorter/older purchase can't reduce or
@@ -54,7 +113,6 @@ export const grantAccess = async (
     `SELECT * FROM grants WHERE member_id = ? AND plan_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`
   ).bind(opts.memberId, opts.planId, now).first()
 
-  const newExpiry = now + seconds
   const expiresAt = existing ? Math.max(existing.expires_at, newExpiry) : newExpiry
 
   if (existing) {
@@ -291,15 +349,16 @@ export const buildGrantsView = async (env: Env, page = 0) => {
   const now = Math.floor(Date.now() / 1000)
   const all = rows.results.map((g: any) => ({
     ...g,
-    status: g.revoked ? 'Revoked' : g.disabled ? 'Inactive' : g.expires_at > now ? 'Active' : 'Expired',
+    status: g.revoked ? 'Revoked' : g.disabled ? 'Inactive' : g.expires_at > now ? 'Active' : 'Ended',
   }))
   const pages = Math.max(1, Math.ceil(all.length / GRANTS_PAGE_SIZE))
   page = Math.min(Math.max(0, page), pages - 1)
   const items = all.slice(page * GRANTS_PAGE_SIZE, (page + 1) * GRANTS_PAGE_SIZE)
 
   const who = (g: any) => (g.discord_user ? `${g.discord_user} (<@${g.member_id}>)` : `<@${g.member_id}>`)
+  const expiryLabel = (g: any) => isLifetimeExpiry(g.expires_at) ? 'Never expires' : `<t:${g.expires_at}:R>`
   const lines = items.map((g: any) =>
-    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires <t:${g.expires_at}:R> — **${g.status}**${g.added_by ? ` — added by ${g.added_by}` : ''}`
+    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires ${expiryLabel(g)} — **${g.status}**${g.added_by ? ` — added by ${g.added_by}` : ''}`
   )
   const content = items.length
     ? `**Access Grants** (page ${page + 1}/${pages})\n\n${lines.join('\n')}`

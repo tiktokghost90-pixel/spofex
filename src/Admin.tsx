@@ -21,7 +21,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [grants, setGrants] = useState<any[]>([])
   const [botStatus, setBotStatus] = useState<any>(null)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
-  const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'expired' | 'revoked'>('all')
+  const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'ended' | 'revoked'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
 
@@ -665,14 +665,14 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
         )}
 
         {tab === 'grants' && (() => {
-          const grantStatus = (g: any) => (g.active ? 'active' : g.disabled ? 'inactive' : g.revoked ? 'revoked' : 'expired')
+          const grantStatus = (g: any) => (g.active ? 'active' : g.disabled ? 'inactive' : g.revoked ? 'revoked' : 'ended')
           const visibleGrants = grants.filter((g: any) => grantFilter === 'all' || grantStatus(g) === grantFilter)
           return (
           <div className="space-y-4">
             <div className="flex justify-between items-center flex-wrap gap-3">
               <h2 className="text-xl font-bold">Access Grants ({grants.filter(g => g.active).length} active)</h2>
               <div className="flex gap-2">
-                {(['all', 'active', 'inactive', 'expired', 'revoked'] as const).map((f) => (
+                {(['all', 'active', 'inactive', 'revoked', 'ended'] as const).map((f) => (
                   <button key={f} className={`btn py-2 px-3 text-sm ${grantFilter === f ? '' : 'btn-outline'}`} onClick={() => setGrantFilter(f)}>
                     {f[0].toUpperCase() + f.slice(1)}
                   </button>
@@ -698,7 +698,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       </div>
                       <div>
                         <p className="muted text-xs mb-1">Expires</p>
-                        <p className="font-semibold">{g.expires_at ? new Date(g.expires_at * 1000).toLocaleString() : 'N/A'}</p>
+                        <p className="font-semibold">{g.expires_at >= 4102444800 ? 'Never' : g.expires_at ? new Date(g.expires_at * 1000).toLocaleString() : 'N/A'}</p>
                         {g.added_by && <p className="muted text-xs">added by {g.added_by}</p>}
                         {g.removed_by && <p className="muted text-xs">removed by {g.removed_by}</p>}
                       </div>
@@ -710,7 +710,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                             : 'bg-red-500/20 text-red-400'
                           }`}
                         >
-                          {g.active ? 'Active' : g.disabled ? 'Inactive' : g.revoked ? 'Revoked' : 'Expired'}
+                          {g.active ? 'Active' : g.disabled ? 'Inactive' : g.revoked ? 'Revoked' : 'Ended'}
                         </span>
                         {g.active && (
                           <button className="text-xs text-yellow-400 hover:underline" onClick={() => toggleGrant(g)}>Remove activation</button>

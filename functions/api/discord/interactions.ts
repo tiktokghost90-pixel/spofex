@@ -589,7 +589,9 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
   }
 }
 
-// /checkaccess — list a member's subscriptions (active + past), ephemeral
+// /checkaccess — member's subscriptions grouped Active / Revoked / Ended.
+// Long lists are split across follow-up messages to stay under Discord's
+// 2000-char limit.
 const handleCheckAccess = async (env: Env, interaction: any) => {
   const guildId = interaction.guild_id
   const userId = interaction.member?.user?.id
@@ -611,7 +613,7 @@ const handleCheckAccess = async (env: Env, interaction: any) => {
        LEFT JOIN plans pl ON g.plan_id = pl.id
        LEFT JOIN products p ON g.product_id = p.id
        WHERE g.member_id = ?
-       ORDER BY g.expires_at DESC LIMIT 50`
+       ORDER BY g.expires_at DESC LIMIT 100`
     ).bind(memberId).all<any>()
 
     const now = Math.floor(Date.now() / 1000)
@@ -619,14 +621,58 @@ const handleCheckAccess = async (env: Env, interaction: any) => {
       return reply(`ℹ️ No subscriptions found for <@${memberId}>.`)
     }
 
-    const lines = rows.results.map((g: any) => {
-      const status = g.revoked ? 'Revoked' : g.disabled ? 'Inactive' : g.expires_at > now ? 'Active' : 'Expired'
-      const left = g.expires_at > now ? ` · ${Math.ceil((g.expires_at - now) / 86400)}d left` : ''
-      return `• **${g.rp || g.product_id || '?'} — ${g.rpl || g.plan_id}**\n  started <t:${g.starts_at}:d> · expires <t:${g.expires_at}:R> · **${status}**${left}${g.added_by ? ` · by ${g.added_by}` : ''}`
-    })
+    const expiryText = (g: any) =>
+      g.expires_at >= 4102444800 ? 'Never expires' : `<t:${g.expires_at}:d>`
 
-    const content = `**Subscriptions for <@${memberId}>${memberName ? ` (${memberName})` : ''}**\n\n${lines.join('\n')}`
-    return json({ type: 4, data: { content: content.slice(0, 1900), flags: 64 } })
+    const fmt = (g: any) => {
+      const name = `**${g.rp || g.product_id || '?'} — ${g.rpl || g.plan_id}**`
+      if (g.revoked) {
+        const when = g.removed_at ? ` · removed <t:${g.removed_at}:d> by ${g.removed_by || 'system'}` : ` · ended <t:${g.expires_at}:d>`
+        return `• ${name}${when}`
+      }
+      if (g.disabled) {
+        return `• ${name} · inactive · expires ${expiryText(g)}`
+      }
+      if (g.expires_at > now) {
+        const left = g.expires_at >= 4102444800 ? '' : ` · ${Math.ceil((g.expires_at - now) / 86400)}d left`
+        return `• ${name} · expires ${expiryText(g)}${left}`
+      }
+      return `• ${name} · ended <t:${g.expires_at}:d>`
+    }
+
+    // Three sections: Active (incl. inactive-but-unexpired), Revoked, Ended.
+    const buckets: Record<string, any[]> = {
+      Active: rows.results.filter((g: any) => !g.revoked && g.expires_at > now),
+      Revoked: rows.results.filter((g: any) => !!g.revoked),
+      Ended: rows.results.filter((g: any) => !g.revoked && g.expires_at <= now),
+    }
+
+    const sections = (['Active', 'Revoked', 'Ended'] as const)
+      .filter(k => buckets[k].length)
+      .map(k => `**${k}**\n${buckets[k].map(fmt).join('\n')}`)
+
+    const header = `**Subscriptions for <@${memberId}>${memberName ? ` (${memberName})` : ''}**\n\n`
+    const body = sections.join('\n\n')
+
+    // Split into <=1900-char messages; first goes in the type-4 response,
+    // the rest as ephemeral follow-ups.
+    const chunks: string[] = []
+    let cur = header
+    for (const line of body.split('\n')) {
+      if ((cur + '\n' + line).length > 1900) { chunks.push(cur); cur = line }
+      else cur += '\n' + line
+    }
+    chunks.push(cur)
+
+    const res = json({ type: 4, data: { content: chunks[0].slice(0, 2000), flags: 64 } })
+    if (chunks.length > 1) {
+      const app = whAppId(interaction, env)
+      const token = interaction.token
+      for (const extra of chunks.slice(1)) {
+        try { await followup(env, app, token, extra.slice(0, 2000)) } catch (e) { console.error('checkaccess followup failed:', e) }
+      }
+    }
+    return res
   } catch (e) {
     console.error('/checkaccess failed:', e)
     return reply('Something went wrong.')
