@@ -148,14 +148,16 @@ export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: s
     const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
     if (order?.discord_member_id) {
       try {
-        await grantAccess(env, {
+        const g = await grantAccess(env, {
           memberId: order.discord_member_id,
           memberName: order.discord,
           planId: order.plan_id,
           orderId,
         })
+        if (!g.ok) (result as any).grantError = g.error
       } catch (e) {
         console.error('Auto-grant on accept failed:', e)
+        ;(result as any).grantError = e instanceof Error ? e.message : String(e)
       }
     }
   }

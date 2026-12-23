@@ -39,10 +39,34 @@ const reply = (content: string, ephemeral = true, extra: any = {}) => json({
   data: { content, ephemeral, ...extra },
 })
 
-const updateMessage = (content: string) => json({
-  type: 7, // UPDATE_MESSAGE
-  data: { content, components: [] },
-})
+// ---------- Deferred-response helpers ----------
+// Discord requires an initial response within ~3s. We defer immediately,
+// then finish work in ctx.waitUntil() and edit/follow up via the webhook.
+
+const appId = (env: Env) => (env as any).DISCORD_APPLICATION_ID || ''
+
+// Edit the deferred original response (@original). For component
+// interactions (type 5 defer) this edits the order message itself.
+const editOriginal = (env: Env, token: string, body: any) =>
+  discordFetch(env, `/webhooks/${appId(env)}/${token}/messages/@original`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  })
+
+// Ephemeral follow-up visible only to the user who clicked/ran the command
+const followup = (env: Env, token: string, content: string) =>
+  discordFetch(env, `/webhooks/${appId(env)}/${token}`, {
+    method: 'POST',
+    body: JSON.stringify({ content, flags: 64 }),
+  })
+
+const safeFollowup = async (env: Env, token: string, content: string) => {
+  try { await followup(env, token, content) } catch (e) { console.error('Followup failed:', e) }
+}
+
+const safeEditOriginal = async (env: Env, token: string, content: string) => {
+  try { await editOriginal(env, token, { content, components: [] }) } catch (e) { console.error('Edit original failed:', e) }
+}
 
 // Check the clicking user has the admin role in this guild
 const isAdmin = async (env: Env, guildId: string, userId: string) => {
@@ -56,7 +80,7 @@ const isAdmin = async (env: Env, guildId: string, userId: string) => {
   }
 }
 
-const handleButton = async (env: Env, interaction: any, request: Request) => {
+const handleButton = async (env: Env, interaction: any, request: Request, ctx?: ExecutionContext) => {
   const customId: string = interaction.data?.custom_id || ''
   const m = customId.match(/^order_(accept|reject):(.+)$/)
   if (!m) return reply('Unknown action.')
@@ -64,23 +88,52 @@ const handleButton = async (env: Env, interaction: any, request: Request) => {
   const [, action, orderId] = m
   const guildId = interaction.guild_id
   const userId = interaction.member?.user?.id
+  const token = interaction.token
 
-  if (!guildId || !userId) return reply('This can only be used inside the server.')
-  if (!(await isAdmin(env, guildId, userId))) {
-    return reply('⛔ You need the admin role to do that.')
+  // Defer as an updated message immediately, then work in the background
+  const deferred = json({ type: 5 }) // DEFERRED_UPDATE_MESSAGE
+
+  const work = async () => {
+    try {
+      if (!guildId || !userId) {
+        await safeEditOriginal(env, token, 'This can only be used inside the server.')
+        return
+      }
+      if (!(await isAdmin(env, guildId, userId))) {
+        await safeFollowup(env, token, '⛔ You need the admin role to do that.')
+        return
+      }
+
+      const status = action === 'accept' ? 'paid' : 'cancelled'
+      const origin = new URL(request.url).origin
+      const result = status === 'paid'
+        ? await acceptOrderWithGrant(env, orderId, origin)
+        : await updateOrderStatus(env, orderId, status, origin)
+
+      if (!result.ok) {
+        await safeEditOriginal(env, token, `⚠️ ${result.error || 'Failed'}`)
+      } else if (result.already) {
+        await safeEditOriginal(env, token, `ℹ️ Order was already **${result.status}**.`)
+      } else {
+        const label = status === 'paid' ? '✅ Accepted — order paid' : '❌ Rejected — order cancelled'
+        await safeEditOriginal(env, token, label)
+      }
+
+      // Surface partial failures (ticket/role) to the admin only
+      const problems = [
+        (result as any).ticketError && `Ticket creation failed: ${(result as any).ticketError}`,
+        (result as any).grantError && `Role grant failed: ${(result as any).grantError}`,
+      ].filter(Boolean)
+      if (problems.length) await safeFollowup(env, token, '⚠️ ' + problems.join('\n'))
+    } catch (e) {
+      console.error('Button handling failed:', e)
+      await safeFollowup(env, token, 'Something went wrong processing that.')
+    }
   }
 
-  const status = action === 'accept' ? 'paid' : 'cancelled'
-  const origin = new URL(request.url).origin
-  const result = status === 'paid'
-    ? await acceptOrderWithGrant(env, orderId, origin)
-    : await updateOrderStatus(env, orderId, status, origin)
-
-  if (!result.ok) return updateMessage(`⚠️ ${result.error || 'Failed'}`)
-  if (result.already) return updateMessage(`ℹ️ Order was already **${result.status}**.`)
-
-  const label = status === 'paid' ? '✅ Accepted — order paid' : '❌ Rejected — order cancelled'
-  return updateMessage(label)
+  if (ctx?.waitUntil) ctx.waitUntil(work())
+  else await work()
+  return deferred
 }
 
 // Autocomplete for /giveaccess plan option — searches D1 products+plans
@@ -109,37 +162,64 @@ const handleAutocomplete = async (env: Env, interaction: any) => {
   })
 }
 
-const handleGiveAccess = async (env: Env, interaction: any) => {
-  const guildId = interaction.guild_id
-  const userId = interaction.member?.user?.id
-  if (!guildId || !userId) return reply('This can only be used inside the server.')
-  if (!(await isAdmin(env, guildId, userId))) {
-    return reply('⛔ You need the admin role to do that.')
+const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
+  const token = interaction.token
+
+  // Defer ephemerally, then run the grant in the background
+  const deferred = json({ type: 6, data: { flags: 64 } }) // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE (ephemeral)
+
+  const work = async () => {
+    const guildId = interaction.guild_id
+    const userId = interaction.member?.user?.id
+    try {
+      if (!guildId || !userId) {
+        await safeEditOriginal(env, token, 'This can only be used inside the server.')
+        return
+      }
+      if (!(await isAdmin(env, guildId, userId))) {
+        await safeEditOriginal(env, token, '⛔ You need the admin role to do that.')
+        return
+      }
+
+      const opts = interaction.data?.options || []
+      const get = (name: string) => opts.find((o: any) => o.name === name)?.value
+      const member = opts.find((o: any) => o.name === 'member')
+      const memberId = member?.user?.id || member?.value
+      const memberName = member?.user?.username || member?.user?.global_name
+      const planId = Number(get('plan'))
+      const amount = get('duration') != null ? Number(get('duration')) : undefined
+      const unit = get('unit') || undefined
+
+      if (!memberId || !planId) {
+        await safeEditOriginal(env, token, 'Missing member or plan.')
+        return
+      }
+
+      const result = await grantAccess(env, { memberId, memberName, planId, amount, unit })
+      if (!result.ok) {
+        await safeEditOriginal(env, token, `⚠️ ${result.error}`)
+        return
+      }
+
+      const until = `<t:${result.expiresAt}:F>`
+      await safeEditOriginal(
+        env, token,
+        result.extended
+          ? `♻️ Extended **${result.productName} — ${result.planLabel}** for <@${memberId}> until ${until}`
+          : `✅ Gave **${result.productName} — ${result.planLabel}** to <@${memberId}> until ${until}`
+      )
+    } catch (e) {
+      console.error('giveaccess failed:', e)
+      await safeEditOriginal(env, token, 'Something went wrong processing that.')
+    }
   }
 
-  const opts = interaction.data?.options || []
-  const get = (name: string) => opts.find((o: any) => o.name === name)?.value
-  const member = opts.find((o: any) => o.name === 'member')
-  const memberId = member?.user?.id || member?.value
-  const memberName = member?.user?.username || member?.user?.global_name
-  const planId = Number(get('plan'))
-  const amount = get('duration') != null ? Number(get('duration')) : undefined
-  const unit = get('unit') || undefined
-
-  if (!memberId || !planId) return reply('Missing member or plan.')
-
-  const result = await grantAccess(env, { memberId, memberName, planId, amount, unit })
-  if (!result.ok) return reply(`⚠️ ${result.error}`)
-
-  const until = `<t:${result.expiresAt}:F>`
-  return reply(
-    result.extended
-      ? `♻️ Extended **${result.productName} — ${result.planLabel}** for <@${memberId}> until ${until}`
-      : `✅ Gave **${result.productName} — ${result.planLabel}** to <@${memberId}> until ${until}`
-  )
+  if (ctx?.waitUntil) ctx.waitUntil(work())
+  else await work()
+  return deferred
 }
 
-export async function onRequestPost({ request, env }: { request: Request; env: Env }) {
+export async function onRequestPost({ request, env, ctx }: { request: Request; env: Env; ctx?: ExecutionContext }) {
   const signature = request.headers.get('x-signature-ed25519') || ''
   const timestamp = request.headers.get('x-signature-timestamp') || ''
   const rawBody = await request.text()
@@ -167,13 +247,13 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     // APPLICATION_COMMAND
     if (interaction.type === 2) {
       const name = interaction.data?.name
-      if (name === 'giveaccess') return handleGiveAccess(env, interaction)
+      if (name === 'giveaccess') return handleGiveAccess(env, interaction, ctx)
       return reply('Unknown command.')
     }
 
     // MESSAGE_COMPONENT (buttons)
     if (interaction.type === 3) {
-      return handleButton(env, interaction, request)
+      return handleButton(env, interaction, request, ctx)
     }
 
     return json({ error: 'Unhandled interaction type' }, 400)

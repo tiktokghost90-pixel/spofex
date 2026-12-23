@@ -74,7 +74,7 @@ export default {
 
       // /api/discord/interactions — Discord bot endpoint (signature-verified inside)
       if (path === '/api/discord/interactions') {
-        if (method === 'POST') return discordInteractionsPost({ request, env } as any)
+        if (method === 'POST') return discordInteractionsPost({ request, env, ctx: _ctx } as any)
         return methodNotAllowed()
       }
 

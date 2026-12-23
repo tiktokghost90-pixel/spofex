@@ -110,9 +110,18 @@ export const postOrderToDiscord = async (env: Env, orderId: string, proofUrl?: s
 
   const embed = orderEmbed(order, { proofUrl: proofUrl || undefined })
 
+  // Ping the admin role so new orders get noticed. Customer input is never
+  // mentioned — embeds don't ping, and content contains only the role mention.
+  const content = s.adminRoleId ? `<@&${s.adminRoleId}>` : undefined
+
   await discordFetch(env, `/channels/${s.ordersChannelId}/messages`, {
     method: 'POST',
-    body: JSON.stringify({ embeds: [embed], components: [orderButtons(orderId)] }),
+    body: JSON.stringify({
+      content,
+      embeds: [embed],
+      components: [orderButtons(orderId)],
+      allowed_mentions: { parse: [], roles: s.adminRoleId ? [s.adminRoleId] : [] },
+    }),
   })
   return true
 }
@@ -148,6 +157,7 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
   ).bind(status, status === 'paid' ? 'paid' : order.payment_status, orderId).run()
 
   // Auto-create ticket on approval
+  let ticketError: string | undefined
   if (status === 'paid') {
     const s = await getDiscordSettings(env)
     if (s.autoTicket && s.guildId) {
@@ -160,11 +170,12 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
         await createTicketForOrder(env, full || order, origin)
       } catch (e) {
         console.error('Ticket creation failed:', e)
+        ticketError = e instanceof Error ? e.message : String(e)
       }
     }
   }
 
-  return { ok: true, status }
+  return { ok: true, status, ticketError }
 }
 
 // ---------- Tickets ----------
