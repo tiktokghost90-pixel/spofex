@@ -198,9 +198,11 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   }
 
   const toggleGrant = async (g: any) => {
+    const activating = !!g.disabled
+    if (!activating && !confirm(`Remove activation for ${g.discord_user || g.member_id}'s ${g.product || ''} — ${g.plan || ''}? The role is removed unless another active grant needs it.`)) return
     try {
       await adminToggleGrant(g.id)
-      setMsg(g.disabled ? 'Grant reactivated — role restored' : 'Grant deactivated — role removed')
+      setMsg(activating ? 'Activated — role restored' : 'Removed activation — grant is now Inactive')
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
@@ -642,6 +644,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       <div>
                         <p className="muted text-xs mb-1">Status</p>
                         <p className="font-semibold">{order.status}</p>
+                        {order.verified_by && <p className="muted text-xs">✓ by {order.verified_by}</p>}
+                        {order.cancelled_by && <p className="muted text-xs">✗ by {order.cancelled_by}</p>}
                         <div className="flex gap-2 mt-1 flex-wrap">
                           <button className="text-xs text-blue-400 hover:underline" onClick={() => openTicket(order.id)}>Open ticket</button>
                           {order.status === 'pending' && (
@@ -695,21 +699,25 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       <div>
                         <p className="muted text-xs mb-1">Expires</p>
                         <p className="font-semibold">{g.expires_at ? new Date(g.expires_at * 1000).toLocaleString() : 'N/A'}</p>
+                        {g.added_by && <p className="muted text-xs">added by {g.added_by}</p>}
+                        {g.removed_by && <p className="muted text-xs">removed by {g.removed_by}</p>}
                       </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => toggleGrant(g)}
-                          disabled={g.revoked || (!g.active && !g.disabled && g.expires_at * 1000 <= Date.now())}
-                          title={g.disabled ? 'Inactive — click to reactivate' : 'Active — click to deactivate'}
-                          className={`text-xs font-semibold px-2 py-1 rounded cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`text-xs font-semibold px-2 py-1 rounded ${
                             g.active ? 'bg-green-500/20 text-green-400'
                             : g.disabled ? 'bg-yellow-500/20 text-yellow-400'
                             : 'bg-red-500/20 text-red-400'
                           }`}
                         >
                           {g.active ? 'Active' : g.disabled ? 'Inactive' : g.revoked ? 'Revoked' : 'Expired'}
-                        </button>
+                        </span>
+                        {g.active && (
+                          <button className="text-xs text-yellow-400 hover:underline" onClick={() => toggleGrant(g)}>Remove activation</button>
+                        )}
+                        {g.disabled && !g.revoked && (
+                          <button className="text-xs text-green-400 hover:underline" onClick={() => toggleGrant(g)}>Activate</button>
+                        )}
                         {g.active && (
                           <button className="text-xs text-red-400 hover:underline" onClick={() => revokeGrant(g.id)}>Revoke</button>
                         )}

@@ -1,6 +1,6 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessagePaid } from './discord/lib'
-import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND, GRANTS_COMMAND, setGrantDisabled } from './discord/grants'
+import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessageVerified } from './discord/lib'
+import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled } from './discord/grants'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -191,6 +191,8 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           method: o.payment_method,
           txid: o.tx_id,
           status: o.status,
+          verified_by: o.verified_by_name || null,
+          cancelled_by: o.cancelled_by_name || null,
           coupon: o.coupon_code,
           proof: o.proof_image_url,
           date: o.created_at ? new Date(o.created_at * 1000).toISOString() : null,
@@ -240,7 +242,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         ? await acceptOrderWithGrant(env, id, origin)
         : await updateOrderStatus(env, id, status as 'paid' | 'cancelled', origin)
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
-      if (status === 'paid') await markOrderMessagePaid(env, id)
+      if (status === 'paid') await markOrderMessageVerified(env, id)
       return json({ success: true })
     }
 
@@ -257,7 +259,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         // Guild-scoped commands appear instantly (global commands can take ~1h)
         const result = await discordFetch(env, `/applications/${appId}/guilds/${cfg.guildId}/commands`, {
           method: 'PUT',
-          body: JSON.stringify([GIVEACCESS_COMMAND, GRANTS_COMMAND]),
+          body: JSON.stringify(ALL_COMMANDS),
         })
         return json({ success: true, response: result })
       } catch (e: any) {
@@ -282,8 +284,13 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           discord_user: g.discord_user,
           product: g.resolved_product || g.product_name,
           plan: g.resolved_plan || g.plan_label,
+          product_id: g.product_id,
           role_id: g.role_id,
+          order_id: g.order_id,
+          starts_at: g.starts_at,
           expires_at: g.expires_at,
+          added_by: g.added_by,
+          removed_by: g.removed_by,
           active: !g.revoked && !g.disabled && g.expires_at > now,
           disabled: !!g.disabled,
           revoked: !!g.revoked,
@@ -301,7 +308,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
         return json({ success: true })
       }
-      const result = await revokeGrant(env, Number(id))
+      const result = await revokeGrant(env, Number(id), { id: 'admin-panel', name: 'Admin panel' })
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
       return json({ success: true })
     }

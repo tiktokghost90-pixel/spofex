@@ -173,9 +173,8 @@ export const postOrderToDiscord = async (env: Env, orderId: string, proofUrl?: s
   return true
 }
 
-// Update the posted order message in #orders (status + remove action buttons).
-// Used when an order is marked paid outside the Accept button (e.g. ticket "Give access").
-export const markOrderMessagePaid = async (env: Env, orderId: string) => {
+// Patch the posted order message in #orders (status + components).
+const patchOrderMessage = async (env: Env, orderId: string, status: string, components: any[]) => {
   const s = await getDiscordSettings(env)
   if (!s.guildId || !s.ordersChannelId) return
   const order: any = await env.DB.prepare(
@@ -189,13 +188,42 @@ export const markOrderMessagePaid = async (env: Env, orderId: string) => {
     await discordFetch(env, `/channels/${s.ordersChannelId}/messages/${order.discord_message_id}`, {
       method: 'PATCH',
       body: JSON.stringify({
-        embeds: [orderEmbed(order, { status: '✅ Paid', items: items || undefined })],
-        components: [],
+        embeds: [orderEmbed(order, { status, items: items || undefined })],
+        components,
       }),
     })
   } catch (e) {
-    console.error('markOrderMessagePaid failed:', e)
+    console.error('patchOrderMessage failed:', e)
   }
+}
+
+// Update the posted order message in #orders (status + remove action buttons).
+// Used when an order is marked paid outside the Accept button (e.g. ticket "Give access").
+export const markOrderMessagePaid = async (env: Env, orderId: string) => {
+  await patchOrderMessage(env, orderId, '✅ Paid', [])
+}
+
+// After Accept: keep a disabled "Verified" marker + a Cancel button, and
+// record who verified the order.
+export const markOrderMessageVerified = async (env: Env, orderId: string) => {
+  const order: any = await env.DB.prepare('SELECT verified_by_name FROM orders WHERE id = ?').bind(orderId).first()
+  const who = order?.verified_by_name ? ` — verified by ${order.verified_by_name}` : ''
+  await patchOrderMessage(env, orderId, `✅ Paid${who}`, [{
+    type: 1,
+    components: [
+      { type: 2, style: 3, label: '✅ Verified', custom_id: 'noop', disabled: true },
+      { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
+    ],
+  }])
+}
+
+// After Cancel: show cancelled state, drop the Cancel button.
+export const markOrderMessageCancelled = async (env: Env, orderId: string, actorName?: string) => {
+  const who = actorName ? ` — by ${actorName}` : ''
+  await patchOrderMessage(env, orderId, `❌ Cancelled${who}`, [{
+    type: 1,
+    components: [{ type: 2, style: 4, label: '❌ Cancelled', custom_id: 'noop', disabled: true }],
+  }])
 }
 
 // ---------- Order status transitions ----------
@@ -224,7 +252,7 @@ const assignCodesForOrder = async (env: Env, orderId: string, order: any) => {
 
 // Shared accept/reject logic used by buttons AND the admin panel.
 // Only acts once: orders already paid/cancelled are left untouched.
-export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid' | 'cancelled' | 'refunded', origin?: string, opts?: { skipTicket?: boolean }) => {
+export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid' | 'cancelled' | 'refunded', origin?: string, opts?: { skipTicket?: boolean; actor?: { id: string; name?: string } }) => {
   const order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first<any>()
   if (!order) return { ok: false, error: 'Order not found' }
   if (order.status !== 'pending') return { ok: true, already: true, status: order.status }
@@ -234,9 +262,19 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
     if (!codes.ok) return { ok: false, error: codes.error }
   }
 
-  await env.DB.prepare(
-    `UPDATE orders SET status = ?, payment_status = ?, updated_at = unixepoch() WHERE id = ? AND status = 'pending'`
-  ).bind(status, status === 'paid' ? 'paid' : order.payment_status, orderId).run()
+  if (status === 'paid') {
+    await env.DB.prepare(
+      `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = unixepoch(), verified_by = ?, verified_by_name = ? WHERE id = ? AND status = 'pending'`
+    ).bind(opts?.actor?.id || null, opts?.actor?.name || null, orderId).run()
+  } else {
+    await env.DB.prepare(
+      `UPDATE orders SET status = ?, payment_status = ?, updated_at = unixepoch(),
+       cancelled_by = CASE WHEN ? = 'cancelled' THEN ? ELSE cancelled_by END,
+       cancelled_by_name = CASE WHEN ? = 'cancelled' THEN ? ELSE cancelled_by_name END
+       WHERE id = ? AND status = 'pending'`
+    ).bind(status, order.payment_status,
+      status, opts?.actor?.id || null, status, opts?.actor?.name || null, orderId).run()
+  }
 
   // Auto-create ticket on approval
   let ticketError: string | undefined

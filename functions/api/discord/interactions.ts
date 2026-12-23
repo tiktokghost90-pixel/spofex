@@ -1,6 +1,6 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessagePaid, getOrderItems } from './lib'
-import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole } from './grants'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, getOrderItems, orderEmbed } from './lib'
+import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -178,7 +178,8 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
               return
             }
           } else {
-            const revokeResult = await revokeGrant(env, Number(idStr))
+            const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
+            const revokeResult = await revokeGrant(env, Number(idStr), actor)
             if (!revokeResult.ok) {
               await safeFollowup(env, app, token, `⚠️ ${revokeResult.error || 'Revoke failed'}`)
               return
@@ -255,11 +256,12 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         }
 
         const origin = new URL(request.url).origin
+        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
         // Mark paid without auto-grant, then grant once explicitly
-        const result = await updateOrderStatus(env, orderId, 'paid', origin, { skipTicket: true })
+        const result = await updateOrderStatus(env, orderId, 'paid', origin, { skipTicket: true, actor })
         if (!result.ok) { await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`); return }
-        // Reflect Paid on the #orders message too
-        await markOrderMessagePaid(env, orderId)
+        // Reflect Paid on the #orders message too (verified marker + Cancel)
+        await markOrderMessageVerified(env, orderId)
 
         // Give the role + subscription grant for every plan in the order
         let grantNote = ''
@@ -275,6 +277,8 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
               memberName: order.discord,
               planId,
               orderId,
+              actorId: actor.id,
+              actorName: actor.name,
             })
             if (!g.ok) errors.push(g.error || 'grant failed')
           }
@@ -292,6 +296,114 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         await safeFollowup(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
       }
     }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // "Cancel" on a verified order → ephemeral confirmation prompt
+  if (customId.startsWith('order_cancel:') && !customId.startsWith('order_cancel_confirm') && !customId.startsWith('order_cancel_dismiss')) {
+    const orderId = customId.split(':')[1]
+    const deferred = deferEphemeral()
+    const work = async () => {
+      try {
+        if (!guildId || !userId) {
+          await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
+          return
+        }
+        if (!(await isAdmin(env, guildId, userId))) {
+          await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        await editOriginal(env, app, token, {
+          content: 'Cancel this order? This will **remove the access granted by it** and mark it Cancelled. Access from other orders is kept.',
+          components: [{
+            type: 1,
+            components: [
+              { type: 2, style: 4, label: 'Yes, cancel order', custom_id: `order_cancel_confirm:${orderId}` },
+              { type: 2, style: 2, label: 'Keep order', custom_id: `order_cancel_dismiss:${orderId}` },
+            ],
+          }],
+        })
+      } catch (e) {
+        console.error('order_cancel failed:', e)
+        await safeEditOriginal(env, app, token, 'Something went wrong.')
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  if (customId.startsWith('order_cancel_dismiss:')) {
+    const deferred = deferEphemeral()
+    const work = async () => { await safeEditOriginal(env, app, token, 'Kept — order unchanged.') }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // Confirmed cancel → revoke this order's grants, release codes, mark cancelled
+  if (customId.startsWith('order_cancel_confirm:')) {
+    const orderId = customId.split(':')[1]
+    const deferred = deferEphemeral()
+    const work = async () => {
+      try {
+        if (!guildId || !userId) {
+          await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
+          return
+        }
+        if (!(await isAdmin(env, guildId, userId))) {
+          await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
+        const result = await cancelPaidOrder(env, orderId, actor)
+        if (!result.ok) {
+          await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`)
+          return
+        }
+        if (result.already) {
+          await safeEditOriginal(env, app, token, `ℹ️ Order was already **${result.status}** — nothing changed.`)
+          return
+        }
+        await safeEditOriginal(env, app, token, '✅ Order cancelled — access from this order removed. The Discord role stays if another active order still needs it.')
+      } catch (e) {
+        console.error('order_cancel_confirm failed:', e)
+        await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to cancel'}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // /removeaccess confirmation button (lives on the ephemeral reply)
+  if (customId.startsWith('ra_confirm:')) {
+    const deferred = deferEphemeral()
+    const work = async () => {
+      try {
+        if (!guildId || !userId) {
+          await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
+          return
+        }
+        if (!(await isAdmin(env, guildId, userId))) {
+          await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const [, memberId, ...rest] = customId.split(':')
+        const productId = rest.join(':')
+        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
+        const result = await endProductAccess(env, memberId, productId, actor)
+        await safeEditOriginal(env, app, token, `✅ Removed **${result.count}** subscription(s) for <@${memberId}>. The role is removed only if no other active grant needs it.`)
+      } catch (e) {
+        console.error('ra_confirm failed:', e)
+        await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  if (customId.startsWith('ra_dismiss:')) {
+    const deferred = deferEphemeral()
+    const work = async () => { await safeEditOriginal(env, app, token, 'Cancelled — access unchanged.') }
     if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
     return deferred
   }
@@ -316,19 +428,48 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         return
       }
 
+      const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
       const status = action === 'accept' ? 'paid' : 'cancelled'
       const origin = new URL(request.url).origin
       const result = status === 'paid'
-        ? await acceptOrderWithGrant(env, orderId, origin)
-        : await updateOrderStatus(env, orderId, status, origin)
+        ? await acceptOrderWithGrant(env, orderId, origin, { actor })
+        : await updateOrderStatus(env, orderId, status, origin, { actor })
 
       if (!result.ok) {
         await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`)
       } else if (result.already) {
         await safeEditOriginal(env, app, token, `ℹ️ Order was already **${result.status}**.`)
       } else {
-        const label = status === 'paid' ? '✅ Accepted — order paid' : '❌ Rejected — order cancelled'
-        await safeEditOriginal(env, app, token, label)
+        // Rebuild the order embed + action buttons on the same message
+        const full: any = await env.DB.prepare(
+          `SELECT o.*, p.name as product_name, pl.label as plan_label
+           FROM orders o JOIN products p ON o.product_id = p.id JOIN plans pl ON o.plan_id = pl.id
+           WHERE o.id = ?`
+        ).bind(orderId).first()
+        const items = await getOrderItems(env, orderId)
+        const who = actor.name ? ` — verified by ${actor.name}` : ''
+        const embedStatus = status === 'paid' ? `✅ Paid${who}` : `❌ Cancelled${who}`
+        const components = status === 'paid'
+          ? [{
+              type: 1,
+              components: [
+                { type: 2, style: 3, label: '✅ Verified', custom_id: 'noop', disabled: true },
+                { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
+              ],
+            }]
+          : [{
+              type: 1,
+              components: [{ type: 2, style: 4, label: '❌ Cancelled', custom_id: 'noop', disabled: true }],
+            }]
+        if (full) {
+          await editOriginal(env, app, token, {
+            embeds: [orderEmbed(full, { status: embedStatus, items: items || undefined })],
+            components,
+          })
+        } else {
+          const label = status === 'paid' ? `✅ Accepted — order paid${who}` : `❌ Rejected — order cancelled${who}`
+          await safeEditOriginal(env, app, token, label)
+        }
       }
 
       // Surface partial failures (ticket/role) to the admin only
@@ -348,10 +489,25 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
   return deferred
 }
 
-// Autocomplete for /giveaccess plan option — searches D1 products+plans
+// Autocomplete for slash command options — searches D1 live
 const handleAutocomplete = async (env: Env, interaction: any) => {
+  const name = interaction.data?.name
   const focused = interaction.data?.options?.find((o: any) => o.focused)
-  if (interaction.data?.name !== 'giveaccess' || focused?.name !== 'plan') {
+
+  // /removeaccess product → product names
+  if (name === 'removeaccess' && focused?.name === 'product') {
+    const query = `%${(focused.value || '').toLowerCase()}%`
+    const rows = await env.DB.prepare(
+      `SELECT id, name FROM products WHERE visible = 1 AND LOWER(name) LIKE ? ORDER BY name LIMIT 25`
+    ).bind(query).all<any>()
+    return json({
+      type: 8,
+      data: { choices: rows.results.map((r: any) => ({ name: r.name.slice(0, 100), value: r.id })) },
+    })
+  }
+
+  // /giveaccess plan → product + plan names
+  if (name !== 'giveaccess' || focused?.name !== 'plan') {
     return json({ type: 8, data: { choices: [] } })
   }
   const query = `%${(focused.value || '').toLowerCase()}%`
@@ -400,7 +556,8 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
     if (!memberId || !planId) return reply('Missing member or plan.')
 
     // D1-only grant save — fast, safe to await before responding
-    const result = await grantAccess(env, { memberId, memberName, planId, amount, unit, skipRole: true })
+    const actorName = interaction.member?.user?.username || interaction.member?.user?.global_name || userId
+    const result = await grantAccess(env, { memberId, memberName, planId, amount, unit, skipRole: true, actorId: userId, actorName })
     if (!result.ok) return reply(`⚠️ ${result.error}`)
 
     const until = `<t:${result.expiresAt}:F>`
@@ -429,6 +586,96 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
   } catch (e) {
     console.error('giveaccess failed:', e)
     return reply('Something went wrong processing that.')
+  }
+}
+
+// /checkaccess — list a member's subscriptions (active + past), ephemeral
+const handleCheckAccess = async (env: Env, interaction: any) => {
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
+  try {
+    if (!guildId || !userId) return reply('This can only be used inside the server.')
+    if (!(await isAdmin(env, guildId, userId))) {
+      return reply('⛔ You need the admin role to do that.')
+    }
+
+    const opts = interaction.data?.options || []
+    const userOpt = opts.find((o: any) => o.name === 'user')
+    const memberId = userOpt?.user?.id || userOpt?.value
+    const memberName = userOpt?.user?.username || userOpt?.user?.global_name
+    if (!memberId) return reply('Missing user.')
+
+    const rows = await env.DB.prepare(
+      `SELECT g.*, COALESCE(g.product_name, p.name) AS rp, COALESCE(g.plan_label, pl.label) AS rpl
+       FROM grants g
+       LEFT JOIN plans pl ON g.plan_id = pl.id
+       LEFT JOIN products p ON g.product_id = p.id
+       WHERE g.member_id = ?
+       ORDER BY g.expires_at DESC LIMIT 50`
+    ).bind(memberId).all<any>()
+
+    const now = Math.floor(Date.now() / 1000)
+    if (!rows.results.length) {
+      return reply(`ℹ️ No subscriptions found for <@${memberId}>.`)
+    }
+
+    const lines = rows.results.map((g: any) => {
+      const status = g.revoked ? 'Revoked' : g.disabled ? 'Inactive' : g.expires_at > now ? 'Active' : 'Expired'
+      const left = g.expires_at > now ? ` · ${Math.ceil((g.expires_at - now) / 86400)}d left` : ''
+      return `• **${g.rp || g.product_id || '?'} — ${g.rpl || g.plan_id}**\n  started <t:${g.starts_at}:d> · expires <t:${g.expires_at}:R> · **${status}**${left}${g.added_by ? ` · by ${g.added_by}` : ''}`
+    })
+
+    const content = `**Subscriptions for <@${memberId}>${memberName ? ` (${memberName})` : ''}**\n\n${lines.join('\n')}`
+    return json({ type: 4, data: { content: content.slice(0, 1900), flags: 64 } })
+  } catch (e) {
+    console.error('/checkaccess failed:', e)
+    return reply('Something went wrong.')
+  }
+}
+
+// /removeaccess — confirm, then end a member's access to one product
+const handleRemoveAccess = async (env: Env, interaction: any) => {
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
+  try {
+    if (!guildId || !userId) return reply('This can only be used inside the server.')
+    if (!(await isAdmin(env, guildId, userId))) {
+      return reply('⛔ You need the admin role to do that.')
+    }
+
+    const opts = interaction.data?.options || []
+    const userOpt = opts.find((o: any) => o.name === 'user')
+    const productOpt = opts.find((o: any) => o.name === 'product')
+    const memberId = userOpt?.user?.id || userOpt?.value
+    const productId = productOpt?.value
+    if (!memberId || !productId) return reply('Missing user or product.')
+
+    const product: any = await env.DB.prepare('SELECT name FROM products WHERE id = ?').bind(productId).first()
+    const count: any = await env.DB.prepare(
+      'SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0'
+    ).bind(memberId, productId).first()
+
+    if (!(count?.c > 0)) {
+      return reply(`ℹ️ <@${memberId}> has no subscriptions for **${product?.name || productId}**.`)
+    }
+
+    return json({
+      type: 4,
+      data: {
+        content: `Remove <@${memberId}>'s access to **${product?.name || productId}**? This ends **${count.c}** subscription(s). The role is removed only if no other active grant needs it.`,
+        flags: 64,
+        components: [{
+          type: 1,
+          components: [
+            { type: 2, style: 4, label: 'Yes, remove access', custom_id: `ra_confirm:${memberId}:${productId}` },
+            { type: 2, style: 2, label: 'Cancel', custom_id: `ra_dismiss:${memberId}:${productId}` },
+          ],
+        }],
+      },
+    })
+  } catch (e) {
+    console.error('/removeaccess failed:', e)
+    return reply('Something went wrong.')
   }
 }
 
@@ -489,6 +736,8 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
       const name = interaction.data?.name
       if (name === 'giveaccess') res = await handleGiveAccess(env, interaction, ctx)
       else if (name === 'grants') res = await handleGrants(env, interaction)
+      else if (name === 'checkaccess') res = await handleCheckAccess(env, interaction)
+      else if (name === 'removeaccess') res = await handleRemoveAccess(env, interaction)
       else res = reply('Unknown command.')
     // MESSAGE_COMPONENT (buttons)
     } else if (interaction.type === 3) {

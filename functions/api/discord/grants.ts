@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, getOrderItems } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, getOrderItems, markOrderMessageCancelled } from './lib'
 
 // ---------- Duration helpers ----------
 
@@ -26,7 +26,7 @@ export const planDurationSeconds = (plan: any): number => {
 // Never duplicates: an active grant for the same member+plan is extended.
 export const grantAccess = async (
   env: Env,
-  opts: { memberId: string; memberName?: string; planId: number; amount?: number; unit?: string; orderId?: string; skipRole?: boolean }
+  opts: { memberId: string; memberName?: string; planId: number; amount?: number; unit?: string; orderId?: string; skipRole?: boolean; actorId?: string; actorName?: string }
 ) => {
   const s = await getDiscordSettings(env)
   if (!s.guildId) return { ok: false, error: 'Discord server not configured' }
@@ -58,13 +58,16 @@ export const grantAccess = async (
   const expiresAt = existing ? Math.max(existing.expires_at, newExpiry) : newExpiry
 
   if (existing) {
-    await env.DB.prepare('UPDATE grants SET expires_at = ?, order_id = COALESCE(?, order_id) WHERE id = ?')
+    // Keep the FIRST order_id — the grant "belongs" to the order that created
+    // it, so cancelling a later extending order can't revoke earlier access.
+    await env.DB.prepare('UPDATE grants SET expires_at = ?, order_id = COALESCE(order_id, ?) WHERE id = ?')
       .bind(expiresAt, opts.orderId || null, existing.id).run()
   } else {
+    const actor = opts.actorName || opts.actorId || null
     await env.DB.prepare(
-      `INSERT INTO grants (member_id, discord_user, product_id, product_name, plan_id, plan_label, role_id, order_id, starts_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(opts.memberId, opts.memberName || null, plan.product_id, plan.product_name, opts.planId, plan.label, roleId, opts.orderId || null, now, expiresAt).run()
+      `INSERT INTO grants (member_id, discord_user, product_id, product_name, plan_id, plan_label, role_id, order_id, starts_at, expires_at, added_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(opts.memberId, opts.memberName || null, plan.product_id, plan.product_name, opts.planId, plan.label, roleId, opts.orderId || null, now, expiresAt, actor).run()
   }
 
   // Give the role (idempotent — Discord ignores duplicates).
@@ -100,13 +103,15 @@ export const assignSubscriptionRole = async (env: Env, memberId: string) => {
 }
 
 // Remove a grant and its role (only if no other active grant uses the same role)
-export const revokeGrant = async (env: Env, grantId: number) => {
+export const revokeGrant = async (env: Env, grantId: number, actor?: { id?: string; name?: string }) => {
   const grant: any = await env.DB.prepare('SELECT * FROM grants WHERE id = ?').bind(grantId).first()
   if (!grant) return { ok: false, error: 'Grant not found' }
   if (grant.revoked) return { ok: true, already: true }
 
   const s = await getDiscordSettings(env)
-  await env.DB.prepare('UPDATE grants SET revoked = 1 WHERE id = ?').bind(grantId).run()
+  const actorName = actor?.name || actor?.id || null
+  await env.DB.prepare('UPDATE grants SET revoked = 1, removed_by = ?, removed_at = unixepoch() WHERE id = ?')
+    .bind(actorName, grantId).run()
 
   // Only remove the role if no OTHER active grant still needs it
   const stillNeeded: any = await env.DB.prepare(
@@ -155,6 +160,46 @@ export const setGrantDisabled = async (env: Env, grantId: number, disabled: bool
   return { ok: true }
 }
 
+// Cancel a paid order: revoke only the grants THIS order created, release
+// its codes, mark the order cancelled and update the Discord message.
+// Access from other orders is untouched (revokeGrant keeps the role while
+// any other active grant needs it).
+export const cancelPaidOrder = async (env: Env, orderId: string, actor?: { id?: string; name?: string }) => {
+  const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
+  if (!order) return { ok: false, error: 'Order not found' }
+  if (order.status !== 'paid') return { ok: true, already: true, status: order.status }
+
+  const grants = await env.DB.prepare(
+    'SELECT id FROM grants WHERE order_id = ? AND revoked = 0'
+  ).bind(orderId).all<any>()
+  for (const g of grants.results) {
+    await revokeGrant(env, g.id, actor)
+  }
+
+  await env.DB.prepare(
+    `UPDATE codes SET status = 'available', order_id = NULL, sold_at = NULL WHERE order_id = ?`
+  ).bind(orderId).run()
+
+  await env.DB.prepare(
+    `UPDATE orders SET status = 'cancelled', updated_at = unixepoch(), cancelled_by = ?, cancelled_by_name = ? WHERE id = ?`
+  ).bind(actor?.id || null, actor?.name || null, orderId).run()
+
+  await markOrderMessageCancelled(env, orderId, actor?.name)
+  return { ok: true }
+}
+
+// End all active access a member has for one product (/removeaccess).
+// Revokes each grant; the role is only removed when nothing else needs it.
+export const endProductAccess = async (env: Env, memberId: string, productId: string, actor?: { id?: string; name?: string }) => {
+  const rows = await env.DB.prepare(
+    `SELECT id FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0`
+  ).bind(memberId, productId).all<any>()
+  for (const g of rows.results) {
+    await revokeGrant(env, g.id, actor)
+  }
+  return { ok: true, count: rows.results.length }
+}
+
 // ---------- Cron: expire grants every 5 minutes ----------
 
 export const runGrantExpiry = async (env: Env) => {
@@ -189,7 +234,7 @@ export const runGrantExpiry = async (env: Env) => {
 
 // Accept an order AND auto-grant the plan's role when the toggle is on
 // and the order has a verified member ID. Used by bot buttons + admin panel.
-export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: string, opts?: { skipTicket?: boolean }) => {
+export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: string, opts?: { skipTicket?: boolean; actor?: { id: string; name?: string } }) => {
   const result = await updateOrderStatus(env, orderId, 'paid', origin, opts)
   if (!result.ok || (result as any).already) return result
 
@@ -209,6 +254,8 @@ export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: s
             memberName: order.discord,
             planId,
             orderId,
+            actorId: opts?.actor?.id,
+            actorName: opts?.actor?.name,
           })
           if (!g.ok) (result as any).grantError = g.error
         } catch (e) {
@@ -252,7 +299,7 @@ export const buildGrantsView = async (env: Env, page = 0) => {
 
   const who = (g: any) => (g.discord_user ? `${g.discord_user} (<@${g.member_id}>)` : `<@${g.member_id}>`)
   const lines = items.map((g: any) =>
-    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires <t:${g.expires_at}:R> — **${g.status}**`
+    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires <t:${g.expires_at}:R> — **${g.status}**${g.added_by ? ` — added by ${g.added_by}` : ''}`
   )
   const content = items.length
     ? `**Access Grants** (page ${page + 1}/${pages})\n\n${lines.join('\n')}`
@@ -307,6 +354,27 @@ export const GIVEACCESS_COMMAND = {
   ],
 }
 
+export const CHECKACCESS_COMMAND = {
+  type: 1,
+  name: 'checkaccess',
+  description: 'Show a member\'s subscriptions (admin only)',
+  options: [
+    { type: 6, name: 'user', description: 'The server member', required: true },
+  ],
+}
+
+export const REMOVEACCESS_COMMAND = {
+  type: 1,
+  name: 'removeaccess',
+  description: 'End a member\'s subscription to a product (admin only)',
+  options: [
+    { type: 6, name: 'user', description: 'The server member', required: true },
+    { type: 3, name: 'product', description: 'Which product', required: true, autocomplete: true },
+  ],
+}
+
+export const ALL_COMMANDS = [GIVEACCESS_COMMAND, GRANTS_COMMAND, CHECKACCESS_COMMAND, REMOVEACCESS_COMMAND]
+
 let registered = false
 
 // Auto-register global commands once per isolate (needs DISCORD_APPLICATION_ID)
@@ -317,7 +385,7 @@ export const ensureCommandsRegistered = async (env: Env) => {
   try {
     await discordFetch(env, `/applications/${appId}/commands`, {
       method: 'PUT',
-      body: JSON.stringify([GIVEACCESS_COMMAND, GRANTS_COMMAND]),
+      body: JSON.stringify(ALL_COMMANDS),
     })
     console.log('Discord slash commands registered')
   } catch (e) {
