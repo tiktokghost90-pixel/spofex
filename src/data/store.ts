@@ -134,6 +134,8 @@ export const adminTogglePlan = (plan_id: number, visible: boolean) =>
   adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'toggle', plan_id, visible }) })
 export const adminDeletePlan = (plan_id: number) =>
   adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'delete', plan_id }) })
+export const adminRegisterCommands = () =>
+  adminApi('commands', { method: 'POST', body: '{}' })
 export const adminGrants = () => adminApi('grants')
 export const adminRevokeGrant = (id: number) =>
   adminApi('grants', { method: 'POST', body: JSON.stringify({ id }) })

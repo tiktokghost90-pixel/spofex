@@ -1,6 +1,6 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus } from './discord/lib'
-import { revokeGrant, acceptOrderWithGrant } from './discord/grants'
+import { updateOrderStatus, discordFetch, getDiscordSettings } from './discord/lib'
+import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND } from './discord/grants'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -215,6 +215,27 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         : await updateOrderStatus(env, id, status as 'paid' | 'cancelled', origin)
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
       return json({ success: true })
+    }
+
+    // ---------- DISCORD COMMAND REGISTRATION ----------
+    if (action === 'commands' && method === 'POST') {
+      const appId = (env as any).DISCORD_APPLICATION_ID
+      const cfg = await getDiscordSettings(env)
+      const missing: string[] = []
+      if (!appId) missing.push('DISCORD_APPLICATION_ID')
+      if (!(env as any).DISCORD_BOT_TOKEN) missing.push('DISCORD_BOT_TOKEN')
+      if (!cfg.guildId) missing.push('discord_guild_id')
+      if (missing.length) return json({ error: 'Missing: ' + missing.join(', ') }, 400)
+      try {
+        // Guild-scoped commands appear instantly (global commands can take ~1h)
+        const result = await discordFetch(env, `/applications/${appId}/guilds/${cfg.guildId}/commands`, {
+          method: 'PUT',
+          body: JSON.stringify([GIVEACCESS_COMMAND]),
+        })
+        return json({ success: true, response: result })
+      } catch (e: any) {
+        return json({ error: e.message || 'Discord registration failed' }, 502)
+      }
     }
 
     // ---------- GRANTS ----------

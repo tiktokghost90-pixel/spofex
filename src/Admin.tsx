@@ -3,7 +3,7 @@ import {
   getAdminToken, setAdminToken, clearAdminToken,
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
-  adminGrants, adminRevokeGrant,
+  adminGrants, adminRevokeGrant, adminRegisterCommands,
   adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
@@ -176,6 +176,22 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const [registering, setRegistering] = useState(false)
+
+  const registerCommands = async () => {
+    setRegistering(true)
+    setMsg('')
+    try {
+      const res = await adminRegisterCommands()
+      const names = Array.isArray(res.response) ? res.response.map((c: any) => `/${c.name}`).join(', ') : ''
+      setMsg(`Commands registered to your server${names ? ': ' + names : ''}`)
+    } catch (e: any) {
+      setMsg('Registration failed: ' + e.message)
+    } finally {
+      setRegistering(false)
     }
   }
 
@@ -521,6 +537,15 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <span className="text-sm">Auto-grant plan role on order accept (verified members)</span>
               </label>
             </div>
+            <button
+              type="button"
+              className="btn btn-secondary py-3 font-semibold"
+              onClick={registerCommands}
+              disabled={registering}
+            >
+              {registering ? 'Registering...' : 'Register /giveaccess to my server'}
+            </button>
+            <p className="muted text-xs">Registers the slash command directly to your server (appears instantly). Requires Server ID, DISCORD_APPLICATION_ID and DISCORD_BOT_TOKEN.</p>
             <button className="btn py-3 font-semibold">Save Settings</button>
           </form>
         )}
