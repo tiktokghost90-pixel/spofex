@@ -92,6 +92,7 @@ const orderButtons = (orderId: string) => ({
   components: [
     { type: 2, style: 3, label: '✅ Accept', custom_id: `order_accept:${orderId}` },
     { type: 2, style: 4, label: '❌ Reject', custom_id: `order_reject:${orderId}` },
+    { type: 2, style: 1, label: '🎫 Open ticket', custom_id: `order_ticket:${orderId}` },
   ],
 })
 
@@ -114,7 +115,7 @@ export const postOrderToDiscord = async (env: Env, orderId: string, proofUrl?: s
   // mentioned — embeds don't ping, and content contains only the role mention.
   const content = s.adminRoleId ? `<@&${s.adminRoleId}>` : undefined
 
-  await discordFetch(env, `/channels/${s.ordersChannelId}/messages`, {
+  const msg: any = await discordFetch(env, `/channels/${s.ordersChannelId}/messages`, {
     method: 'POST',
     body: JSON.stringify({
       content,
@@ -123,7 +124,34 @@ export const postOrderToDiscord = async (env: Env, orderId: string, proofUrl?: s
       allowed_mentions: { parse: [], roles: s.adminRoleId ? [s.adminRoleId] : [] },
     }),
   })
+  if (msg?.id) {
+    await env.DB.prepare('UPDATE orders SET discord_message_id = ? WHERE id = ?').bind(msg.id, orderId).run()
+  }
   return true
+}
+
+// Update the posted order message in #orders (status + remove action buttons).
+// Used when an order is marked paid outside the Accept button (e.g. ticket "Give access").
+export const markOrderMessagePaid = async (env: Env, orderId: string) => {
+  const s = await getDiscordSettings(env)
+  if (!s.guildId || !s.ordersChannelId) return
+  const order: any = await env.DB.prepare(
+    `SELECT o.*, p.name as product_name, pl.label as plan_label
+     FROM orders o JOIN products p ON o.product_id = p.id JOIN plans pl ON o.plan_id = pl.id
+     WHERE o.id = ?`
+  ).bind(orderId).first()
+  if (!order?.discord_message_id) return
+  try {
+    await discordFetch(env, `/channels/${s.ordersChannelId}/messages/${order.discord_message_id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        embeds: [orderEmbed(order, { status: '✅ Paid' })],
+        components: [],
+      }),
+    })
+  } catch (e) {
+    console.error('markOrderMessagePaid failed:', e)
+  }
 }
 
 // ---------- Order status transitions ----------
@@ -139,7 +167,7 @@ const assignCode = async (env: Env, order: any) => {
 
 // Shared accept/reject logic used by buttons AND the admin panel.
 // Only acts once: orders already paid/cancelled are left untouched.
-export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid' | 'cancelled' | 'refunded', origin?: string) => {
+export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid' | 'cancelled' | 'refunded', origin?: string, opts?: { skipTicket?: boolean }) => {
   const order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first<any>()
   if (!order) return { ok: false, error: 'Order not found' }
   if (order.status !== 'pending') return { ok: true, already: true, status: order.status }
@@ -158,7 +186,7 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
 
   // Auto-create ticket on approval
   let ticketError: string | undefined
-  if (status === 'paid') {
+  if (status === 'paid' && !opts?.skipTicket) {
     const s = await getDiscordSettings(env)
     if (s.autoTicket && s.guildId) {
       try {
@@ -167,7 +195,10 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
            FROM orders o JOIN products p ON o.product_id = p.id JOIN plans pl ON o.plan_id = pl.id
            WHERE o.id = ?`
         ).bind(orderId).first<any>()
-        await createTicketForOrder(env, full || order, origin)
+        const channelId = await createTicketForOrder(env, full || order, origin)
+        if (channelId) {
+          await env.DB.prepare('UPDATE orders SET ticket_channel_id = ? WHERE id = ?').bind(channelId, orderId).run()
+        }
       } catch (e) {
         console.error('Ticket creation failed:', e)
         ticketError = e instanceof Error ? e.message : String(e)
@@ -190,9 +221,9 @@ const PERMS = {
 
 const allowFor = (...bits: bigint[]) => bits.reduce((a, b) => a | b, 0n).toString()
 
-export const createTicketForOrder = async (env: Env, order: any, origin?: string) => {
+export const createTicketForOrder = async (env: Env, order: any, origin?: string, opts?: { support?: boolean }) => {
   const s = await getDiscordSettings(env)
-  if (!s.guildId || !s.ordersChannelId) return
+  if (!s.guildId || !s.ordersChannelId) return null
 
   const memberId = order.discord_member_id || null
   const overwrites: any[] = [
@@ -226,16 +257,35 @@ export const createTicketForOrder = async (env: Env, order: any, origin?: string
     ? `${origin || ''}${order.proof_image_url}`
     : null
 
+  const statusLabel = opts?.support ? '🎫 Support Ticket' : '✅ Paid'
+
+  // Ping the admin role on every new ticket; customer input never mentions
+  const content = s.adminRoleId ? `<@&${s.adminRoleId}>` : undefined
+
+  // Support tickets get Give access + Close; approval tickets get Close only
+  // (access was already granted on accept).
+  const components = opts?.support
+    ? [{
+        type: 1,
+        components: [
+          { type: 2, style: 3, label: '✅ Give access', custom_id: `ticket_grant:${order.id}` },
+          { type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' },
+        ],
+      }]
+    : [{
+        type: 1,
+        components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }],
+      }]
+
   await discordFetch(env, `/channels/${channel.id}/messages`, {
     method: 'POST',
     body: JSON.stringify({
-      embeds: [orderEmbed(order, { status: '✅ Paid', proofUrl: proofUrl?.startsWith('http') ? proofUrl : undefined })],
-      components: [{
-        type: 1,
-        components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }],
-      }],
+      content,
+      embeds: [orderEmbed(order, { status: statusLabel, proofUrl: proofUrl?.startsWith('http') ? proofUrl : undefined })],
+      components,
       // Never echo customer input or codes — delivery is manual
-      allowed_mentions: { parse: [] },
+      allowed_mentions: { parse: [], roles: s.adminRoleId ? [s.adminRoleId] : [] },
     }),
   })
+  return channel.id as string
 }

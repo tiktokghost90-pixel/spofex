@@ -147,6 +147,8 @@ export const adminSetStock = (plan_id: number, stock: number) =>
 export const adminOrders = () => adminApi('orders')
 export const adminOrderStatus = (id: string, status: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, status }) })
+export const adminOpenTicket = (id: string) =>
+  adminApi('orders', { method: 'POST', body: JSON.stringify({ id, open_ticket: true }) })
 export const adminSettings = () => adminApi('settings')
 export const adminSaveSettings = (settings: any) =>
   adminApi('settings', { method: 'POST', body: JSON.stringify({ settings }) })

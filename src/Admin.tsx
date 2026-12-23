@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
 } from './data/store'
@@ -238,6 +238,17 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const openTicket = async (id: string) => {
+    try {
+      const res = await adminOpenTicket(id)
+      const url = `https://discord.com/channels/${res.guild_id}/${res.channel_id}`
+      window.open(url, '_blank')
+      setMsg(res.existing ? 'Ticket already exists — opened it' : 'Ticket created — opened it')
+    } catch (e: any) {
+      setMsg('Failed to open ticket: ' + e.message)
     }
   }
 
@@ -631,12 +642,15 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       <div>
                         <p className="muted text-xs mb-1">Status</p>
                         <p className="font-semibold">{order.status}</p>
-                        {order.status === 'pending' && (
-                          <div className="flex gap-2 mt-1">
-                            <button className="text-xs text-green-400 hover:underline" onClick={() => setOrderStatus(order.id, 'paid')}>Mark paid</button>
-                            <button className="text-xs text-red-400 hover:underline" onClick={() => setOrderStatus(order.id, 'cancelled')}>Cancel</button>
-                          </div>
-                        )}
+                        <div className="flex gap-2 mt-1 flex-wrap">
+                          <button className="text-xs text-blue-400 hover:underline" onClick={() => openTicket(order.id)}>Open ticket</button>
+                          {order.status === 'pending' && (
+                            <>
+                              <button className="text-xs text-green-400 hover:underline" onClick={() => setOrderStatus(order.id, 'paid')}>Mark paid</button>
+                              <button className="text-xs text-red-400 hover:underline" onClick={() => setOrderStatus(order.id, 'cancelled')}>Cancel</button>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>

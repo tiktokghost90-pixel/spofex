@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessagePaid } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole } from './grants'
 
 const hexToBytes = (hex: string) => {
@@ -190,6 +190,98 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
       } catch (e) {
         console.error('Grants interaction failed:', e)
         await safeFollowup(env, app, token, 'Something went wrong.')
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // "Open ticket" on an order message → private support ticket (no grant, stays pending)
+  if (customId.startsWith('order_ticket:')) {
+    const orderId = customId.split(':')[1]
+    const deferred = json({ type: 5 }) // DEFERRED_UPDATE_MESSAGE
+    const work = async () => {
+      try {
+        if (!guildId || !userId || !(await isAdmin(env, guildId, userId))) {
+          await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
+        if (!order) { await safeEditOriginal(env, app, token, '⚠️ Order not found.'); return }
+
+        const ticketLink = (chId: string) => `https://discord.com/channels/${guildId}/${chId}`
+
+        if (order.ticket_channel_id) {
+          await safeEditOriginal(env, app, token, `🎫 Ticket already open for this order: ${ticketLink(order.ticket_channel_id)}`)
+          return
+        }
+
+        const full: any = await env.DB.prepare(
+          `SELECT o.*, p.name as product_name, pl.label as plan_label
+           FROM orders o JOIN products p ON o.product_id = p.id JOIN plans pl ON o.plan_id = pl.id
+           WHERE o.id = ?`
+        ).bind(orderId).first()
+        const channelId = await createTicketForOrder(env, full || order, new URL(request.url).origin, { support: true })
+        if (!channelId) { await safeEditOriginal(env, app, token, '⚠️ Could not create ticket — check Discord settings.'); return }
+        await env.DB.prepare('UPDATE orders SET ticket_channel_id = ? WHERE id = ?').bind(channelId, orderId).run()
+        await safeEditOriginal(env, app, token, `🎫 Ticket opened: ${ticketLink(channelId)}`)
+      } catch (e) {
+        console.error('order_ticket failed:', e)
+        await safeFollowup(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to open ticket'}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // "Give access" inside a support ticket → mark paid + grant role (once)
+  if (customId.startsWith('ticket_grant:')) {
+    const orderId = customId.split(':')[1]
+    const deferred = json({ type: 5 })
+    const work = async () => {
+      try {
+        if (!guildId || !userId || !(await isAdmin(env, guildId, userId))) {
+          await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
+        if (!order) { await safeEditOriginal(env, app, token, '⚠️ Order not found.'); return }
+        if (order.status !== 'pending') {
+          await editOriginal(env, app, token, {
+            content: `ℹ️ Order **${order.short_id || orderId}** is already **${order.status}** — access was already processed.`,
+            components: [{ type: 1, components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }] }],
+          })
+          return
+        }
+
+        const origin = new URL(request.url).origin
+        // Mark paid without auto-grant, then grant once explicitly
+        const result = await updateOrderStatus(env, orderId, 'paid', origin, { skipTicket: true })
+        if (!result.ok) { await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`); return }
+        // Reflect Paid on the #orders message too
+        await markOrderMessagePaid(env, orderId)
+
+        // Give the role + subscription grant for the verified member
+        let grantNote = ''
+        if (order.discord_member_id) {
+          const g = await grantAccess(env, {
+            memberId: order.discord_member_id,
+            memberName: order.discord,
+            planId: order.plan_id,
+            orderId,
+          })
+          if (!g.ok) grantNote = `\n⚠️ Role grant failed: ${g.error}`
+        } else {
+          grantNote = '\n_No verified Discord member on this order — role not assigned._'
+        }
+
+        await editOriginal(env, app, token, {
+          content: `✅ **Access granted** — order **${order.short_id || orderId}** marked **Paid**.${grantNote}`,
+          components: [{ type: 1, components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }] }],
+        })
+      } catch (e) {
+        console.error('ticket_grant failed:', e)
+        await safeFollowup(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
       }
     }
     if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()

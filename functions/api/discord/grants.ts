@@ -187,8 +187,8 @@ export const runGrantExpiry = async (env: Env) => {
 
 // Accept an order AND auto-grant the plan's role when the toggle is on
 // and the order has a verified member ID. Used by bot buttons + admin panel.
-export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: string) => {
-  const result = await updateOrderStatus(env, orderId, 'paid', origin)
+export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: string, opts?: { skipTicket?: boolean }) => {
+  const result = await updateOrderStatus(env, orderId, 'paid', origin, opts)
   if (!result.ok || (result as any).already) return result
 
   const s = await getDiscordSettings(env)

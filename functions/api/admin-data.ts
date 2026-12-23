@@ -1,5 +1,5 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus, discordFetch, getDiscordSettings } from './discord/lib'
+import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessagePaid } from './discord/lib'
 import { revokeGrant, acceptOrderWithGrant, GIVEACCESS_COMMAND, GRANTS_COMMAND, setGrantDisabled } from './discord/grants'
 
 const json = (body: any, status = 200) =>
@@ -198,6 +198,29 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     if (action === 'orders' && method === 'POST') {
       const body: any = await request.json()
       const { id, status } = body
+
+      // Open a support ticket for an order (no grant, stays pending)
+      if (body.open_ticket) {
+        if (!id) return json({ error: 'id required' }, 400)
+        const order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<any>()
+        if (!order) return json({ error: 'Order not found' }, 404)
+        if (order.ticket_channel_id) {
+          const cfg = await getDiscordSettings(env)
+          return json({ success: true, channel_id: order.ticket_channel_id, guild_id: cfg.guildId, existing: true })
+        }
+        const full = await env.DB.prepare(
+          `SELECT o.*, p.name as product_name, pl.label as plan_label
+           FROM orders o JOIN products p ON o.product_id = p.id JOIN plans pl ON o.plan_id = pl.id
+           WHERE o.id = ?`
+        ).bind(id).first<any>()
+        const origin = new URL(request.url).origin
+        const channelId = await createTicketForOrder(env, full || order, origin, { support: true })
+        if (!channelId) return json({ error: 'Could not create ticket — check Discord settings' }, 502)
+        await env.DB.prepare('UPDATE orders SET ticket_channel_id = ? WHERE id = ?').bind(channelId, id).run()
+        const cfg = await getDiscordSettings(env)
+        return json({ success: true, channel_id: channelId, guild_id: cfg.guildId })
+      }
+
       if (!id || !['pending', 'paid', 'cancelled', 'refunded'].includes(status)) {
         return json({ error: 'id and valid status required' }, 400)
       }
@@ -215,6 +238,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         ? await acceptOrderWithGrant(env, id, origin)
         : await updateOrderStatus(env, id, status as 'paid' | 'cancelled', origin)
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
+      if (status === 'paid') await markOrderMessagePaid(env, id)
       return json({ success: true })
     }
 
