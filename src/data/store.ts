@@ -85,6 +85,16 @@ export const uploadProof = async (file: File): Promise<{ key: string }> => {
   return data
 }
 
+export const checkMember = async (username: string): Promise<{ verified: boolean; error?: string; missing?: string[] }> => {
+  const res = await fetch('/api/check-member', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username }),
+  })
+  const data = (await res.json().catch(() => ({}))) as any
+  return { verified: !!data.verified, error: data.error, missing: data.missing }
+}
+
 export const fetchOrderStatus = async (token: string): Promise<any> => {
   return api(`/api/order-status?token=${encodeURIComponent(token)}`)
 }

@@ -12,7 +12,8 @@ const PUBLIC_SETTINGS = [
   'binance_icon_url',
   'usdt_icon_url',
   'other_payment_icon_url',
-  'other_payment_label'
+  'other_payment_label',
+  'require_server_member'
 ]
 
 export async function onRequestGet({ env }: { env: Env }) {

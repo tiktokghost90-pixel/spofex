@@ -10,6 +10,7 @@ import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
 import { onRequestGet as proofGet, onRequestPost as proofPost } from '../functions/api/proof'
 import { onRequestPost as discordInteractionsPost } from '../functions/api/discord/interactions'
 import { runGrantExpiry } from '../functions/api/discord/grants'
+import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
 
 interface Env {
   DB: D1Database
@@ -62,6 +63,12 @@ export default {
       // /api/order-status (public, token-protected)
       if (path === '/api/order-status') {
         if (method === 'GET') return orderStatusGet({ request, env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/check-member — Discord username verification (rate-limited)
+      if (path === '/api/check-member') {
+        if (method === 'POST') return checkMemberPost({ request, env } as any)
         return methodNotAllowed()
       }
 

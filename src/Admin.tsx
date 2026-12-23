@@ -19,6 +19,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [orders, setOrders] = useState<any[]>([])
   const [coupons, setCoupons] = useState<any[]>([])
   const [grants, setGrants] = useState<any[]>([])
+  const [botStatus, setBotStatus] = useState<any>(null)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
@@ -33,6 +34,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
         plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible, role_id: pl.role_id })),
       })))
       setSettingsState(s.settings || {})
+      setBotStatus(s.bot_status || null)
       setOrders(o.orders || [])
       setCoupons(c.coupons || [])
       setGrants(g.grants || [])
@@ -482,6 +484,27 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
             </div>
 
             <h3 className="text-lg font-bold pt-4 border-t border-[var(--border)]">Discord Bot</h3>
+            {botStatus && (() => {
+              const labels: Record<string, string> = {
+                guild_id: 'Server (Guild) ID',
+                orders_channel: 'Orders Channel ID',
+                admin_role: 'Admin Role ID',
+                ticket_category: 'Ticket Category ID',
+                bot_token: 'DISCORD_BOT_TOKEN secret',
+                public_key: 'DISCORD_PUBLIC_KEY secret',
+                application_id: 'DISCORD_APPLICATION_ID secret',
+              }
+              const missing = Object.entries(labels).filter(([k]) => !botStatus[k]).map(([, v]) => v)
+              if (!missing.length) return <p className="text-green-400 text-sm font-semibold">✓ Bot fully configured</p>
+              return (
+                <div className="panel p-4 border-yellow-500/40 space-y-1">
+                  <p className="font-semibold text-yellow-400">Bot not fully configured — missing:</p>
+                  <ul className="text-sm muted list-disc list-inside">
+                    {missing.map((m) => <li key={m}>{m}</li>)}
+                  </ul>
+                </div>
+              )
+            })()}
             <div className="grid md:grid-cols-2 gap-4">
               <div>
                 <label className="block mb-2 text-sm font-medium">Server (Guild) ID</label>

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { OrderStatus } from './Checkout'
 import { Admin } from './Admin'
-import { fetchProducts, fetchSettings, validateCoupon, createOrder, uploadProof, DEFAULT_SETTINGS, type Product } from './data/store'
+import { fetchProducts, fetchSettings, validateCoupon, createOrder, uploadProof, checkMember, DEFAULT_SETTINGS, type Product } from './data/store'
 
 const idFromHash = () => {
   const raw = window.location.hash.slice(1)
@@ -727,6 +727,8 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
   const [orderToken, setOrderToken] = useState('')
   const [orderError, setOrderError] = useState('')
   const [needsJoin, setNeedsJoin] = useState(false)
+  const [memberStatus, setMemberStatus] = useState<'idle' | 'checking' | 'verified' | 'not_found' | 'error'>('idle')
+  const [memberError, setMemberError] = useState('')
   const [couponCode, setCouponCode] = useState('')
   const [discount, setDiscount] = useState(0)
   const [couponValid, setCouponValid] = useState<boolean | null>(null)
@@ -778,11 +780,38 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
     }
   }
 
+  const runMemberCheck = async () => {
+    const username = discord.trim()
+    if (!username) { setMemberStatus('idle'); setMemberError(''); return }
+    setMemberStatus('checking')
+    setMemberError('')
+    setNeedsJoin(false)
+    try {
+      const result = await checkMember(username)
+      if (result.verified) {
+        setMemberStatus('verified')
+      } else if (result.error === 'bot_not_configured') {
+        setMemberStatus('error')
+        setMemberError(`Verification is not configured (${(result.missing || []).join(', ')})`)
+      } else {
+        setMemberStatus('not_found')
+      }
+    } catch {
+      setMemberStatus('error')
+      setMemberError('Verification failed. Please try again.')
+    }
+  }
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault()
     setOrderError('')
     setNeedsJoin(false)
-    
+
+    if (memberRequired && selectedMethod !== 'other' && memberStatus !== 'verified') {
+      setOrderError('Verify your Discord username first.')
+      return
+    }
+
     if (selectedMethod === 'other') {
       if (settings.discord_invite) {
         window.open(settings.discord_invite, '_blank')
@@ -859,6 +888,8 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
 
   const binanceAvailable = settings.binance_id
   const usdtAvailable = settings.usdt_address
+  const memberRequired = settings.require_server_member === '1' || settings.require_server_member === 'true'
+  const memberOk = !memberRequired || memberStatus === 'verified'
   const subtotal = checkoutItems.reduce((sum: number, item: CartItem) => sum + (item.price * item.quantity), 0)
   const discountAmount = subtotal * (discount / 100)
   const total = subtotal - discountAmount
@@ -944,8 +975,59 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           </div>
 
           <form onSubmit={handleSubmit} className="panel p-6 space-y-5">
+            {memberRequired && (
+              <div className="space-y-3">
+                <div>
+                  <label className="block mb-2 font-medium">Discord Username</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      className="field flex-1"
+                      placeholder="Your Discord username"
+                      value={discord}
+                      onChange={(e) => { setDiscord(e.target.value); setMemberStatus('idle'); setMemberError(''); setNeedsJoin(false) }}
+                      required
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary px-5"
+                      onClick={runMemberCheck}
+                      disabled={memberStatus === 'checking' || !discord.trim()}
+                    >
+                      {memberStatus === 'checking' ? '...' : 'Check'}
+                    </button>
+                  </div>
+                </div>
+                {memberStatus === 'verified' && (
+                  <p className="text-green-400 text-sm font-semibold">✓ Verified — you're in our server</p>
+                )}
+                {memberStatus === 'not_found' && (
+                  <div className="panel p-4 text-center space-y-3 border-yellow-500/40">
+                    <p className="font-semibold">Join our server first</p>
+                    <p className="muted text-sm">Your Discord username must be a member of our Discord server to place this order.</p>
+                    {settings.discord_invite && (
+                      <a href={settings.discord_invite} target="_blank" rel="noopener noreferrer" className="btn inline-block">
+                        Join Discord Server
+                      </a>
+                    )}
+                    <button type="button" className="btn btn-outline w-full" onClick={runMemberCheck}>
+                      Check again
+                    </button>
+                  </div>
+                )}
+                {memberStatus === 'error' && (
+                  <p className="text-red-400 text-sm">{memberError || 'Verification failed. Please try again.'}</p>
+                )}
+              </div>
+            )}
+
+            {!memberOk && memberRequired && memberStatus !== 'not_found' && (
+              <p className="muted text-sm text-center py-2">Verify your Discord username above to continue to payment.</p>
+            )}
+
+            <div className={!memberOk ? 'opacity-40 pointer-events-none select-none space-y-5' : 'space-y-5'}>
             <h2 className="text-xl font-bold">Payment Method</h2>
-            
+
             <div className="space-y-3">
               {binanceAvailable && (
                 <label className={`choice p-4 flex items-center gap-4 ${selectedMethod === 'binance' ? 'aria-pressed="true"' : ''}`}>
@@ -1022,6 +1104,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
 
             {selectedMethod && selectedMethod !== 'other' && (
               <>
+                {!memberRequired && (
                 <div>
                   <label className="block mb-2 font-medium">Discord Username</label>
                   <input 
@@ -1033,6 +1116,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
                     required
                   />
                 </div>
+                )}
                 <div>
                   <label className="block mb-2 font-medium">Transaction ID</label>
                   <input 
@@ -1058,6 +1142,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
                 </div>
               </>
             )}
+            </div>
 
             {needsJoin && (
               <div className="panel p-6 text-center space-y-4 border-yellow-500/40">
@@ -1068,7 +1153,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
                     Join Discord Server
                   </a>
                 )}
-                <button type="button" className="btn btn-outline w-full" onClick={() => handleSubmit()}>
+                <button type="button" className="btn btn-outline w-full" onClick={runMemberCheck}>
                   Check again
                 </button>
               </div>
@@ -1077,7 +1162,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
             <button 
               type="submit" 
               className="btn w-full py-4 font-semibold text-lg" 
-              disabled={processing || !selectedMethod || needsJoin}
+              disabled={processing || !selectedMethod || needsJoin || !memberOk}
             >
               {processing ? 'Processing...' : selectedMethod === 'other' ? 'Open Discord' : 'Complete Order'}
             </button>

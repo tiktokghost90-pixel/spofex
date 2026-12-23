@@ -263,7 +263,16 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     if (action === 'settings' && method === 'GET') {
       const rows = await env.DB.prepare('SELECT key, value FROM settings').all<any>()
       const settings = rows.results.reduce((acc: any, r: any) => { acc[r.key] = r.value; return acc }, {})
-      return json({ settings })
+      const bot_status = {
+        guild_id: !!settings.discord_guild_id,
+        orders_channel: !!settings.discord_orders_channel_id,
+        admin_role: !!settings.discord_admin_role_id,
+        ticket_category: !!settings.discord_ticket_category_id,
+        bot_token: !!(env as any).DISCORD_BOT_TOKEN,
+        public_key: !!(env as any).DISCORD_PUBLIC_KEY,
+        application_id: !!(env as any).DISCORD_APPLICATION_ID,
+      }
+      return json({ settings, bot_status })
     }
     if (action === 'settings' && method === 'POST') {
       const body: any = await request.json()
