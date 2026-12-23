@@ -8,12 +8,17 @@ import { handleAdminApi } from '../functions/api/admin-data'
 import { onRequestGet as couponsGet } from '../functions/api/coupons'
 import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
 import { onRequestGet as proofGet, onRequestPost as proofPost } from '../functions/api/proof'
+import { onRequestPost as discordInteractionsPost } from '../functions/api/discord/interactions'
+import { runGrantExpiry } from '../functions/api/discord/grants'
 
 interface Env {
   DB: D1Database
   PROOFS: R2Bucket
   ASSETS: Fetcher
   ADMIN_TOKEN?: string
+  DISCORD_BOT_TOKEN?: string
+  DISCORD_PUBLIC_KEY?: string
+  DISCORD_APPLICATION_ID?: string
 }
 
 const methodNotAllowed = () =>
@@ -57,6 +62,12 @@ export default {
       // /api/order-status (public, token-protected)
       if (path === '/api/order-status') {
         if (method === 'GET') return orderStatusGet({ request, env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/discord/interactions — Discord bot endpoint (signature-verified inside)
+      if (path === '/api/discord/interactions') {
+        if (method === 'POST') return discordInteractionsPost({ request, env } as any)
         return methodNotAllowed()
       }
 
@@ -114,5 +125,10 @@ export default {
 
     // Static assets / SPA fallback
     return env.ASSETS.fetch(request)
+  },
+
+  // Cron: expire Discord role grants every 5 minutes
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runGrantExpiry(env))
   },
 } satisfies ExportedHandler<Env>

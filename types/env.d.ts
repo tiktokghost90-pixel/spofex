@@ -3,4 +3,6 @@ export interface Env {
   PROOFS: R2Bucket
   ASSETS: Fetcher
   ADMIN_TOKEN?: string
+  DISCORD_BOT_TOKEN?: string
+  DISCORD_PUBLIC_KEY?: string
 }

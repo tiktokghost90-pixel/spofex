@@ -726,6 +726,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
   const [success, setSuccess] = useState(false)
   const [orderToken, setOrderToken] = useState('')
   const [orderError, setOrderError] = useState('')
+  const [needsJoin, setNeedsJoin] = useState(false)
   const [couponCode, setCouponCode] = useState('')
   const [discount, setDiscount] = useState(0)
   const [couponValid, setCouponValid] = useState<boolean | null>(null)
@@ -777,9 +778,10 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
     }
   }
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const handleSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault()
     setOrderError('')
+    setNeedsJoin(false)
     
     if (selectedMethod === 'other') {
       if (settings.discord_invite) {
@@ -823,7 +825,11 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
       clearCart()
       sessionStorage.removeItem('buy_now_item')
     } catch (err: any) {
-      setOrderError(err.message || 'Failed to create order. Please try again.')
+      if (err.message === 'not_in_server') {
+        setNeedsJoin(true)
+      } else {
+        setOrderError(err.message || 'Failed to create order. Please try again.')
+      }
       setProcessing(false)
     }
   }
@@ -1053,11 +1059,25 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
               </>
             )}
 
+            {needsJoin && (
+              <div className="panel p-6 text-center space-y-4 border-yellow-500/40">
+                <p className="font-semibold text-lg">Join our server to continue</p>
+                <p className="muted text-sm">Your Discord username must be a member of our Discord server to place this order.</p>
+                {settings.discord_invite && (
+                  <a href={settings.discord_invite} target="_blank" rel="noopener noreferrer" className="btn inline-block">
+                    Join Discord Server
+                  </a>
+                )}
+                <button type="button" className="btn btn-outline w-full" onClick={() => handleSubmit()}>
+                  Check again
+                </button>
+              </div>
+            )}
             {orderError && <p className="text-red-400 text-sm">{orderError}</p>}
             <button 
               type="submit" 
               className="btn w-full py-4 font-semibold text-lg" 
-              disabled={processing || !selectedMethod}
+              disabled={processing || !selectedMethod || needsJoin}
             >
               {processing ? 'Processing...' : selectedMethod === 'other' ? 'Open Discord' : 'Complete Order'}
             </button>

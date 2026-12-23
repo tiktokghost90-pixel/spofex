@@ -1,4 +1,6 @@
 import type { Env } from '../../types/env'
+import { updateOrderStatus } from './discord/lib'
+import { revokeGrant, acceptOrderWithGrant } from './discord/grants'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -33,6 +35,7 @@ async function mapProducts(env: Env, admin = false) {
         price_cents: pl.price_cents,
         stock: await stockCount(env, pl.id),
         visible: pl.visible,
+        role_id: pl.role_id ?? null,
       })
     }
     out.push({
@@ -113,6 +116,14 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         await env.DB.prepare(
           'UPDATE plans SET visible = ?, updated_at = unixepoch() WHERE id = ?'
         ).bind(visible ? 1 : 0, plan_id).run()
+        return json({ success: true })
+      }
+
+      if (op === 'role') {
+        const { plan_id, role_id } = body
+        if (!plan_id) return json({ error: 'plan_id required' }, 400)
+        await env.DB.prepare('UPDATE plans SET role_id = ?, updated_at = unixepoch() WHERE id = ?')
+          .bind(role_id ? String(role_id) : null, plan_id).run()
         return json({ success: true })
       }
 
@@ -198,21 +209,53 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       if (!id || !['pending', 'paid', 'cancelled', 'refunded'].includes(status)) {
         return json({ error: 'id and valid status required' }, 400)
       }
-      const order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<any>()
+      const order = await env.DB.prepare('SELECT id, status FROM orders WHERE id = ?').bind(id).first<any>()
       if (!order) return json({ error: 'Order not found' }, 404)
 
-      if (status === 'paid' && order.status !== 'paid') {
-        // Manually confirm payment (e.g. Other Payment via Discord) — assign a code atomically
-        const code = await env.DB.prepare(
-          `UPDATE codes SET status = 'sold', order_id = ?, sold_at = unixepoch()
-           WHERE id = (SELECT id FROM codes WHERE plan_id = ? AND status = 'available' LIMIT 1)
-           RETURNING code`
-        ).bind(id, order.plan_id).first<any>()
-        if (!code) return json({ error: 'No codes available for this plan' }, 400)
+      if (status === 'refunded') {
+        await env.DB.prepare('UPDATE orders SET status = ?, updated_at = unixepoch() WHERE id = ?').bind(status, id).run()
+        return json({ success: true })
       }
-      await env.DB.prepare(
-        `UPDATE orders SET status = ?, payment_status = ?, updated_at = unixepoch() WHERE id = ?`
-      ).bind(status, status === 'paid' ? 'paid' : order.payment_status, id).run()
+
+      // Shared logic with the Discord bot buttons — assigns code once, creates ticket on approval
+      const origin = new URL(request.url).origin
+      const result = status === 'paid'
+        ? await acceptOrderWithGrant(env, id, origin)
+        : await updateOrderStatus(env, id, status as 'paid' | 'cancelled', origin)
+      if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
+      return json({ success: true })
+    }
+
+    // ---------- GRANTS ----------
+    if (action === 'grants' && method === 'GET') {
+      const rows = await env.DB.prepare(
+        `SELECT g.*, pl.label as plan_label, p.name as product_name
+         FROM grants g
+         LEFT JOIN plans pl ON g.plan_id = pl.id
+         LEFT JOIN products p ON g.product_id = p.id
+         ORDER BY g.created_at DESC LIMIT 300`
+      ).all<any>()
+      const now = Math.floor(Date.now() / 1000)
+      return json({
+        grants: rows.results.map((g: any) => ({
+          id: g.id,
+          member_id: g.member_id,
+          discord_user: g.discord_user,
+          product: g.product_name,
+          plan: g.plan_label,
+          role_id: g.role_id,
+          expires_at: g.expires_at,
+          active: !g.revoked && g.expires_at > now,
+          revoked: !!g.revoked,
+        })),
+      })
+    }
+    if (action === 'grants' && method === 'POST') {
+      const body: any = await request.json()
+      const { id } = body
+      if (!id) return json({ error: 'id required' }, 400)
+      const result = await revokeGrant(env, Number(id))
+      if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
       return json({ success: true })
     }
 

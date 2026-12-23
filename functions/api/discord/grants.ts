@@ -1,0 +1,201 @@
+import type { Env } from '../../../types/env'
+import { discordFetch, getDiscordSettings, updateOrderStatus } from './lib'
+
+// ---------- Duration helpers ----------
+
+const UNIT_SECONDS: Record<string, number> = {
+  hours: 3600,
+  days: 86400,
+  weeks: 604800,
+}
+
+// Map a plan's stored duration_value + duration_unit to seconds
+export const planDurationSeconds = (plan: any): number => {
+  const value = Number(plan.duration_value) || 0
+  const unit = (plan.duration_unit || 'days').toLowerCase()
+  if (unit === 'hours') return value * UNIT_SECONDS.hours
+  if (unit === 'weeks') return value * UNIT_SECONDS.weeks
+  if (unit === 'months') return value * 30 * UNIT_SECONDS.days
+  if (unit === 'years') return value * 365 * UNIT_SECONDS.days
+  return value * UNIT_SECONDS.days // 'days', 'custom', fallback
+}
+
+// ---------- Core grant logic ----------
+
+// Gives the plan's Discord role to a member and records/extends a grant.
+// Never duplicates: an active grant for the same member+plan is extended.
+export const grantAccess = async (
+  env: Env,
+  opts: { memberId: string; memberName?: string; planId: number; amount?: number; unit?: string; orderId?: string }
+) => {
+  const s = await getDiscordSettings(env)
+  if (!s.guildId) return { ok: false, error: 'Discord server not configured' }
+
+  const plan: any = await env.DB.prepare(
+    'SELECT pl.*, p.name as product_name FROM plans pl JOIN products p ON pl.product_id = p.id WHERE pl.id = ?'
+  ).bind(opts.planId).first()
+  if (!plan) return { ok: false, error: 'Plan not found' }
+  if (!plan.role_id) return { ok: false, error: `No Discord role configured for "${plan.label}" — set it in admin` }
+
+  const now = Math.floor(Date.now() / 1000)
+  let seconds: number
+  if (opts.amount && opts.amount > 0) {
+    seconds = Math.floor(opts.amount) * (UNIT_SECONDS[opts.unit || 'days'] || UNIT_SECONDS.days)
+  } else {
+    seconds = planDurationSeconds(plan)
+  }
+  if (seconds <= 0) return { ok: false, error: 'Invalid duration' }
+
+  // Existing active grant for this member+plan? Extend it instead of duplicating.
+  const existing: any = await env.DB.prepare(
+    `SELECT * FROM grants WHERE member_id = ? AND plan_id = ? AND revoked = 0 AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`
+  ).bind(opts.memberId, opts.planId, now).first()
+
+  const base = existing ? Math.max(now, existing.expires_at) : now
+  const expiresAt = base + seconds
+
+  if (existing) {
+    await env.DB.prepare('UPDATE grants SET expires_at = ?, order_id = COALESCE(?, order_id) WHERE id = ?')
+      .bind(expiresAt, opts.orderId || null, existing.id).run()
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO grants (member_id, discord_user, product_id, plan_id, role_id, order_id, starts_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(opts.memberId, opts.memberName || null, plan.product_id, opts.planId, plan.role_id, opts.orderId || null, now, expiresAt).run()
+  }
+
+  // Give the role (idempotent — Discord ignores duplicates)
+  try {
+    await discordFetch(env, `/guilds/${s.guildId}/members/${opts.memberId}/roles/${plan.role_id}`, { method: 'PUT' })
+  } catch (e) {
+    return { ok: false, error: `Grant saved but role assignment failed: ${e}` }
+  }
+
+  return {
+    ok: true,
+    extended: !!existing,
+    expiresAt,
+    planLabel: plan.label,
+    productName: plan.product_name,
+  }
+}
+
+// Remove a grant and its role (only if no other active grant uses the same role)
+export const revokeGrant = async (env: Env, grantId: number) => {
+  const grant: any = await env.DB.prepare('SELECT * FROM grants WHERE id = ?').bind(grantId).first()
+  if (!grant) return { ok: false, error: 'Grant not found' }
+  if (grant.revoked) return { ok: true, already: true }
+
+  const s = await getDiscordSettings(env)
+  await env.DB.prepare('UPDATE grants SET revoked = 1 WHERE id = ?').bind(grantId).run()
+
+  // Only remove the role if no OTHER active grant still needs it
+  const stillNeeded: any = await env.DB.prepare(
+    `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND expires_at > ? AND id != ?`
+  ).bind(grant.member_id, grant.role_id, Math.floor(Date.now() / 1000), grantId).first()
+
+  if (s.guildId && grant.role_id && !(stillNeeded?.c > 0)) {
+    try {
+      await discordFetch(env, `/guilds/${s.guildId}/members/${grant.member_id}/roles/${grant.role_id}`, { method: 'DELETE' })
+    } catch (e) {
+      console.error('Role removal failed:', e)
+    }
+  }
+  return { ok: true }
+}
+
+// ---------- Cron: expire grants every 5 minutes ----------
+
+export const runGrantExpiry = async (env: Env) => {
+  const now = Math.floor(Date.now() / 1000)
+  const expired = await env.DB.prepare(
+    `SELECT * FROM grants WHERE revoked = 0 AND expires_at <= ? LIMIT 100`
+  ).bind(now).all<any>()
+  if (!expired.results.length) return { processed: 0 }
+
+  const s = await getDiscordSettings(env)
+  let processed = 0
+
+  for (const grant of expired.results) {
+    try {
+      // Don't strip the role while another active grant uses it
+      const stillNeeded: any = await env.DB.prepare(
+        `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND expires_at > ? AND id != ?`
+      ).bind(grant.member_id, grant.role_id, now, grant.id).first()
+
+      if (s.guildId && grant.role_id && !(stillNeeded?.c > 0)) {
+        await discordFetch(env, `/guilds/${s.guildId}/members/${grant.member_id}/roles/${grant.role_id}`, { method: 'DELETE' })
+      }
+      await env.DB.prepare('UPDATE grants SET revoked = 1 WHERE id = ?').bind(grant.id).run()
+      processed++
+    } catch (e) {
+      // Discord failed — leave revoked=0 so the next cron run retries
+      console.error(`Grant expiry failed for grant ${grant.id}:`, e)
+    }
+  }
+  return { processed }
+}
+
+// Accept an order AND auto-grant the plan's role when the toggle is on
+// and the order has a verified member ID. Used by bot buttons + admin panel.
+export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: string) => {
+  const result = await updateOrderStatus(env, orderId, 'paid', origin)
+  if (!result.ok || (result as any).already) return result
+
+  const s = await getDiscordSettings(env)
+  if (s.autoGrantRole) {
+    const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
+    if (order?.discord_member_id) {
+      try {
+        await grantAccess(env, {
+          memberId: order.discord_member_id,
+          memberName: order.discord,
+          planId: order.plan_id,
+          orderId,
+        })
+      } catch (e) {
+        console.error('Auto-grant on accept failed:', e)
+      }
+    }
+  }
+  return result
+}
+
+// ---------- Slash command registration ----------
+
+export const GIVEACCESS_COMMAND = {
+  type: 1,
+  name: 'giveaccess',
+  description: 'Give a server member timed access to a plan (assigns its Discord role)',
+  options: [
+    { type: 6, name: 'member', description: 'The server member', required: true },
+    { type: 3, name: 'plan', description: 'Which plan', required: true, autocomplete: true },
+    { type: 10, name: 'duration', description: 'Amount (defaults to the plan duration)', required: false },
+    {
+      type: 3, name: 'unit', description: 'Time unit', required: false,
+      choices: [
+        { name: 'Hours', value: 'hours' },
+        { name: 'Days', value: 'days' },
+        { name: 'Weeks', value: 'weeks' },
+      ],
+    },
+  ],
+}
+
+let registered = false
+
+// Auto-register global commands once per isolate (needs DISCORD_APPLICATION_ID)
+export const ensureCommandsRegistered = async (env: Env) => {
+  const appId = (env as any).DISCORD_APPLICATION_ID
+  if (!appId || registered) return
+  registered = true
+  try {
+    await discordFetch(env, `/applications/${appId}/commands`, {
+      method: 'PUT',
+      body: JSON.stringify([GIVEACCESS_COMMAND]),
+    })
+    console.log('Discord slash commands registered')
+  } catch (e) {
+    console.error('Command registration failed:', e)
+  }
+}

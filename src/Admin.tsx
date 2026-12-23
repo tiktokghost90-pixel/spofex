@@ -2,7 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react'
 import {
   getAdminToken, setAdminToken, clearAdminToken,
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
-  adminAddPlan, adminTogglePlan, adminDeletePlan,
+  adminAddPlan, adminTogglePlan, adminDeletePlan, adminPlanRole,
+  adminGrants, adminRevokeGrant,
   adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
@@ -12,27 +13,29 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [token, setToken] = useState('')
   const [loggedIn, setLoggedIn] = useState(!!getAdminToken())
   const [msg, setMsg] = useState('')
-  const [tab, setTab] = useState<'products' | 'settings' | 'orders' | 'coupons'>('products')
+  const [tab, setTab] = useState<'products' | 'settings' | 'orders' | 'coupons' | 'grants'>('products')
   const [products, setProductsState] = useState<Product[]>([])
   const [settings, setSettingsState] = useState<any>({})
   const [orders, setOrders] = useState<any[]>([])
   const [coupons, setCoupons] = useState<any[]>([])
+  const [grants, setGrants] = useState<any[]>([])
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
 
   const loadAll = async () => {
     try {
-      const [p, s, o, c] = await Promise.all([
-        adminProducts(), adminSettings(), adminOrders(), adminCoupons(),
+      const [p, s, o, c, g] = await Promise.all([
+        adminProducts(), adminSettings(), adminOrders(), adminCoupons(), adminGrants(),
       ])
       setProductsState((p.products || []).map((x: any) => ({
         id: x.id, name: x.name, about: x.about, image: x.image,
-        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible })),
+        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible, role_id: pl.role_id })),
       })))
       setSettingsState(s.settings || {})
       setOrders(o.orders || [])
       setCoupons(c.coupons || [])
+      setGrants(g.grants || [])
     } catch (e: any) {
       if (e.message === 'unauthorized') {
         setLoggedIn(false)
@@ -69,7 +72,6 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
     const newSettings = {
       ...settings,
       discord_invite: formData.get('discord_invite') as string,
-      discord_webhook: formData.get('discord_webhook') as string,
       discord_username: formData.get('discord_username') as string,
       admin_tag_name: formData.get('admin_tag_name') as string,
       accent_color: formData.get('accent_color') as string,
@@ -81,6 +83,13 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       binance_icon_url: formData.get('binance_icon_url') as string,
       usdt_icon_url: formData.get('usdt_icon_url') as string,
       other_payment_icon_url: formData.get('other_payment_icon_url') as string,
+      discord_guild_id: formData.get('discord_guild_id') as string,
+      discord_orders_channel_id: formData.get('discord_orders_channel_id') as string,
+      discord_admin_role_id: formData.get('discord_admin_role_id') as string,
+      discord_ticket_category_id: formData.get('discord_ticket_category_id') as string,
+      require_server_member: formData.get('require_server_member') ? '1' : '0',
+      auto_create_ticket: formData.get('auto_create_ticket') ? '1' : '0',
+      auto_grant_role: formData.get('auto_grant_role') ? '1' : '0',
     }
     try {
       await adminSaveSettings(newSettings)
@@ -161,6 +170,28 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       const planId = res?.plan_id
       if (planId && stock > 0) await adminSetStock(planId, stock)
       setMsg('Plan added!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const updatePlanRole = async (planId: number | undefined, roleId: string) => {
+    if (!planId) return
+    try {
+      await adminPlanRole(planId, roleId.trim())
+      setMsg('Role ID saved!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const revokeGrant = async (id: number) => {
+    if (!confirm('Revoke this access and remove the role?')) return
+    try {
+      await adminRevokeGrant(id)
+      setMsg('Grant revoked!')
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
@@ -275,6 +306,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
           <button className={`btn py-2 px-4 text-sm ${tab === 'settings' ? '' : 'btn-outline'}`} onClick={() => setTab('settings')}>Settings</button>
           <button className={`btn py-2 px-4 text-sm ${tab === 'coupons' ? '' : 'btn-outline'}`} onClick={() => setTab('coupons')}>Coupons</button>
           <button className={`btn py-2 px-4 text-sm ${tab === 'orders' ? '' : 'btn-outline'}`} onClick={() => setTab('orders')}>Orders</button>
+          <button className={`btn py-2 px-4 text-sm ${tab === 'grants' ? '' : 'btn-outline'}`} onClick={() => setTab('grants')}>Grants</button>
         </div>
         <p role="status" className="mb-4 text-green-400 text-sm">{msg}</p>
         
@@ -317,7 +349,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                     {p.plans.map((plan, idx) => {
                       const isOn = plan.visible !== 0
                       return (
-                      <div key={idx} className={`grid grid-cols-[1fr_auto_auto_auto] gap-2 items-end ${isOn ? '' : 'opacity-50'}`}>
+                      <div key={idx} className={`grid grid-cols-[1fr_auto_auto_auto_auto] gap-2 items-end ${isOn ? '' : 'opacity-50'}`}>
                         <div className="p-2 bg-[var(--bg-dark)] rounded-lg border border-[var(--border)]">
                           <p className="muted text-xs mb-1">Plan</p>
                           <p className="font-medium text-sm">{plan.label}</p>
@@ -328,6 +360,15 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                             type="number" step="0.01" className="field text-sm py-2 w-24" 
                             defaultValue={plan.price || 0} 
                             onBlur={(e) => updatePlanPrice(plan.id, parseFloat(e.target.value) || 0)} 
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs muted mb-1">Role ID</label>
+                          <input 
+                            type="text" className="field text-sm py-2 w-32" 
+                            placeholder="Discord role ID"
+                            defaultValue={plan.role_id || ''} 
+                            onBlur={(e) => updatePlanRole(plan.id, e.target.value)} 
                           />
                         </div>
                         <button
@@ -368,12 +409,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <input name="discord_username" className="field" placeholder="Your Discord username" defaultValue={settings.discord_username || ''} />
               </div>
               <div>
-                <label className="block mb-2 text-sm font-medium">Admin Discord Tag (for webhook mentions)</label>
+                <label className="block mb-2 text-sm font-medium">Admin Discord Username</label>
                 <input name="admin_tag_name" className="field" placeholder="e.g., frank.klop" defaultValue={settings.admin_tag_name || ''} />
-              </div>
-              <div>
-                <label className="block mb-2 text-sm font-medium">Discord Webhook URL</label>
-                <input name="discord_webhook" className="field" placeholder="https://discord.com/api/webhooks/..." defaultValue={settings.discord_webhook || ''} />
               </div>
               <div>
                 <label className="block mb-2 text-sm font-medium">Logo URL</label>
@@ -442,6 +479,38 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                   </div>
                 )}
               </div>
+            </div>
+
+            <h3 className="text-lg font-bold pt-4 border-t border-[var(--border)]">Discord Bot</h3>
+            <div className="grid md:grid-cols-2 gap-4">
+              <div>
+                <label className="block mb-2 text-sm font-medium">Server (Guild) ID</label>
+                <input name="discord_guild_id" className="field" placeholder="123456789012345678" defaultValue={settings.discord_guild_id || ''} />
+              </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">Orders Channel ID</label>
+                <input name="discord_orders_channel_id" className="field" placeholder="Channel ID for new orders" defaultValue={settings.discord_orders_channel_id || ''} />
+              </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">Admin Role ID</label>
+                <input name="discord_admin_role_id" className="field" placeholder="Role allowed to accept/reject" defaultValue={settings.discord_admin_role_id || ''} />
+              </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">Ticket Category ID</label>
+                <input name="discord_ticket_category_id" className="field" placeholder="Category for auto tickets" defaultValue={settings.discord_ticket_category_id || ''} />
+              </div>
+              <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
+                <input type="checkbox" name="require_server_member" defaultChecked={settings.require_server_member === '1' || settings.require_server_member === 'true'} className="w-4 h-4" />
+                <span className="text-sm">Require server membership at checkout</span>
+              </label>
+              <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
+                <input type="checkbox" name="auto_create_ticket" defaultChecked={settings.auto_create_ticket === '1' || settings.auto_create_ticket === 'true'} className="w-4 h-4" />
+                <span className="text-sm">Auto-create ticket on approval</span>
+              </label>
+              <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
+                <input type="checkbox" name="auto_grant_role" defaultChecked={settings.auto_grant_role === '1' || settings.auto_grant_role === 'true'} className="w-4 h-4" />
+                <span className="text-sm">Auto-grant plan role on order accept (verified members)</span>
+              </label>
             </div>
             <button className="btn py-3 font-semibold">Save Settings</button>
           </form>
@@ -513,6 +582,46 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                             <button className="text-xs text-green-400 hover:underline" onClick={() => setOrderStatus(order.id, 'paid')}>Mark paid</button>
                             <button className="text-xs text-red-400 hover:underline" onClick={() => setOrderStatus(order.id, 'cancelled')}>Cancel</button>
                           </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'grants' && (
+          <div className="space-y-4">
+            <h2 className="text-xl font-bold">Access Grants ({grants.filter(g => g.active).length} active)</h2>
+            {grants.length === 0 ? <p className="muted">No grants yet</p> : (
+              <div className="space-y-3">
+                {grants.map((g: any) => (
+                  <div key={g.id} className={`panel p-4 ${g.active ? '' : 'opacity-50'}`}>
+                    <div className="grid md:grid-cols-5 gap-4 text-sm items-center">
+                      <div>
+                        <p className="muted text-xs mb-1">Member</p>
+                        <p className="font-semibold">{g.discord_user || g.member_id}</p>
+                      </div>
+                      <div>
+                        <p className="muted text-xs mb-1">Product</p>
+                        <p className="font-semibold">{g.product || 'N/A'}</p>
+                      </div>
+                      <div>
+                        <p className="muted text-xs mb-1">Plan</p>
+                        <p className="font-semibold">{g.plan || 'N/A'}</p>
+                      </div>
+                      <div>
+                        <p className="muted text-xs mb-1">Expires</p>
+                        <p className="font-semibold">{g.expires_at ? new Date(g.expires_at * 1000).toLocaleString() : 'N/A'}</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-semibold px-2 py-1 rounded ${g.active ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}>
+                          {g.active ? 'Active' : g.revoked ? 'Revoked' : 'Expired'}
+                        </span>
+                        {g.active && (
+                          <button className="text-xs text-red-400 hover:underline" onClick={() => revokeGrant(g.id)}>Revoke</button>
                         )}
                       </div>
                     </div>

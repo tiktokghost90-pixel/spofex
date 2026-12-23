@@ -1,5 +1,6 @@
 import type { Env } from '../../types/env'
 import { checkRateLimit, getClientIP } from './utils/rate-limit'
+import { getDiscordSettings, findMemberByUsername, postOrderToDiscord } from './discord/lib'
 
 export async function onRequestPost({ request, env }: { request: Request; env: Env }) {
   try {
@@ -31,6 +32,37 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         status: 400,
         headers: { 'Content-Type': 'application/json' }
       })
+    }
+
+    // Discord server membership check (when enabled)
+    const discordCfg = await getDiscordSettings(env)
+    let discordMemberId: string | null = null
+    if (discordCfg.requireMember && payment_method !== 'other') {
+      if (!discordCfg.guildId) {
+        return new Response(JSON.stringify({ error: 'Server membership check is not configured' }), {
+          status: 500, headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      // Stricter limits on the member lookup to prevent username enumeration
+      if (!checkRateLimit(`member:${ip}`, 10, 60000) || !checkRateLimit(`member:${discordCfg.guildId}:${discord.trim().toLowerCase()}`, 5, 60000)) {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429, headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      try {
+        const member = await findMemberByUsername(env, discordCfg.guildId, discord)
+        if (!member?.user?.id) {
+          return new Response(JSON.stringify({ error: 'not_in_server' }), {
+            status: 403, headers: { 'Content-Type': 'application/json' }
+          })
+        }
+        discordMemberId = member.user.id
+      } catch (e) {
+        console.error('Member lookup failed:', e)
+        return new Response(JSON.stringify({ error: 'Could not verify server membership, try again' }), {
+          status: 502, headers: { 'Content-Type': 'application/json' }
+        })
+      }
     }
 
     // Get plan details from database (never trust browser)
@@ -109,12 +141,13 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
     // Create order in database
     await env.DB.prepare(
-      `INSERT INTO orders (id, email, discord, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token, proof_image_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      `INSERT INTO orders (id, email, discord, discord_member_id, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token, proof_image_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
     ).bind(
       orderId,
       email || null,
       discord,
+      discordMemberId,
       plan.product_id,
       plan_id,
       quantity,
@@ -127,58 +160,12 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       proofUrl
     ).run()
 
-    // Send Discord webhook notification
-    const settings = await env.DB.prepare(
-      'SELECT key, value FROM settings WHERE key IN (?, ?, ?)'
-    ).bind('discord_webhook', 'discord_username', 'admin_tag_name').all()
-
-    const settingsMap = settings.results.reduce((acc: any, s: any) => {
-      acc[s.key] = s.value
-      return acc
-    }, {})
-
-    if (settingsMap.discord_webhook) {
-      const webhookBody: any = {
-        embeds: [{
-          title: '🛒 New Order - RobRun',
-          color: 99,
-          fields: [
-            { name: 'Product', value: plan.product_name, inline: true },
-            { name: 'Plan', value: plan.label, inline: true },
-            { name: 'Price', value: `$${(amountCents / 100).toFixed(2)}`, inline: true },
-            { name: 'Discord', value: discord, inline: true },
-            { name: 'Payment Method', value: payment_method, inline: true },
-            { name: 'Order ID', value: orderId, inline: false },
-          ],
-          timestamp: new Date().toISOString()
-        }]
-      }
-
-      if (proofUrl) {
-        webhookBody.embeds[0].fields.push({
-          name: 'Payment Receipt',
-          value: `[View receipt](${new URL(proofUrl, request.url).href})`,
-          inline: false,
-        })
-      }
-
-      if (tx_id) {
-        webhookBody.embeds[0].fields.push({
-          name: 'Transaction ID',
-          value: tx_id,
-          inline: false,
-        })
-      }
-
-      if (settingsMap.admin_tag_name) {
-        webhookBody.content = `<@${settingsMap.admin_tag_name}> 🆕 New order received!`
-      }
-
-      await fetch(settingsMap.discord_webhook, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(webhookBody)
-      })
+    // Notify Discord via the bot (order message with Accept/Reject buttons)
+    try {
+      const absoluteProof = proofUrl ? new URL(proofUrl, request.url).href : null
+      await postOrderToDiscord(env, orderId, absoluteProof)
+    } catch (e) {
+      console.error('Discord notification failed:', e)
     }
 
     return new Response(JSON.stringify({
