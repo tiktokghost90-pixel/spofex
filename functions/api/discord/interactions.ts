@@ -10,7 +10,7 @@ const hexToBytes = (hex: string) => {
 
 // Ed25519 verify: signature over (timestamp + raw body) with the app's public key
 const verifySignature = async (env: Env, signature: string, timestamp: string, rawBody: string) => {
-  const publicKeyHex = (env as any).DISCORD_PUBLIC_KEY
+  const publicKeyHex = ((env as any).DISCORD_PUBLIC_KEY || '').trim()
   if (!publicKeyHex) {
     console.error('DISCORD_PUBLIC_KEY not configured — rejecting interaction')
     return false
@@ -348,6 +348,8 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
   const reg = ensureCommandsRegistered(env)
   if (ctx?.waitUntil) ctx.waitUntil(reg)
   else reg.catch((e) => console.error('Command registration failed:', e))
+
+  console.log(`Interaction received: type=${interaction.type} name=${interaction.data?.name || '-'} custom_id=${interaction.data?.custom_id || '-'}`)
 
   try {
     // PING

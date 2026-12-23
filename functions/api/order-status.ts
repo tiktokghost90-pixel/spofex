@@ -23,6 +23,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
   }
 
   return Response.json({
+    id: order.id,
     status: order.status,
     product: order.product_name,
     plan: order.plan_label,

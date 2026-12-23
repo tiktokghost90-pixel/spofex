@@ -3,7 +3,7 @@ import type { Env } from '../../../types/env'
 const API = 'https://discord.com/api/v10'
 
 export const discordFetch = async (env: Env, path: string, init?: RequestInit) => {
-  const token = (env as any).DISCORD_BOT_TOKEN
+  const token = ((env as any).DISCORD_BOT_TOKEN || '').trim()
   if (!token) throw new Error('DISCORD_BOT_TOKEN not configured')
   const res = await fetch(`${API}${path}`, {
     ...init,
@@ -214,7 +214,7 @@ export const createTicketForOrder = async (env: Env, order: any, origin?: string
   const channel: any = await discordFetch(env, `/guilds/${s.guildId}/channels`, {
     method: 'POST',
     body: JSON.stringify({
-      name: `order-${order.id.slice(0, 8)}`,
+      name: `order-${order.id}`,
       type: 0,
       parent_id: s.ticketCategoryId || undefined,
       topic: `Order ${order.id} — ${order.discord || 'customer'}`,

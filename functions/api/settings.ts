@@ -2,6 +2,7 @@ import type { Env } from '../../types/env'
 
 // Public settings that can be exposed to frontend
 const PUBLIC_SETTINGS = [
+  'site_name',
   'discord_invite',
   'discord_username',
   'accent_color',

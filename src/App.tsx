@@ -203,10 +203,10 @@ function Navbar({ cartCount, onCartClick, settings, mobileMenu, setMobileMenu }:
               <img src={settings.logo_url} alt="Logo" className="w-10 h-10 rounded-xl object-contain" />
             ) : (
               <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[var(--primary)] to-[var(--secondary)] flex items-center justify-center font-bold text-lg text-white">
-                R
+                {(settings.site_name || 'SpoFex').charAt(0)}
               </div>
             )}
-            <span className="text-xl font-bold tracking-tight">RobRun</span>
+            <span className="text-xl font-bold tracking-tight">{settings.site_name || 'SpoFex'}</span>
           </a>
           
           <div className="hidden md:flex items-center gap-6">
@@ -422,7 +422,7 @@ function HomePage({ products, settings, loadError }: {
               transition={{ delay: 0.2 }}
             >
               <h1 className="text-5xl md:text-7xl font-bold leading-tight tracking-tight">
-                RobRun Cheats
+                {settings.site_name || 'SpoFex'} Cheats
                 <br />
                 <span className="text-gradient">and Spoofer</span>
               </h1>
@@ -725,6 +725,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
   const [processing, setProcessing] = useState(false)
   const [success, setSuccess] = useState(false)
   const [orderToken, setOrderToken] = useState('')
+  const [placedOrderId, setPlacedOrderId] = useState('')
   const [orderError, setOrderError] = useState('')
   const [needsJoin, setNeedsJoin] = useState(false)
   const [memberStatus, setMemberStatus] = useState<'idle' | 'checking' | 'verified' | 'not_found' | 'error'>('idle')
@@ -845,7 +846,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           quantity: item.quantity,
           proof_url: idx === 0 ? proofUrl : undefined,
         })
-        if (!firstToken) firstToken = order.order_token
+        if (!firstToken) { firstToken = order.order_token; setPlacedOrderId(order.order_id) }
       }
 
       setOrderToken(firstToken)
@@ -876,6 +877,9 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           </motion.div>
           <h2 className="text-2xl font-bold mb-3">Order Submitted!</h2>
           <p className="muted mb-6">Your order has been received. We'll process it and deliver your codes shortly.</p>
+          {placedOrderId && (
+            <p className="mb-4 text-sm">Order ID: <span className="font-mono font-semibold select-all">{placedOrderId}</span></p>
+          )}
           {orderToken && (
             <a href={`#order/${orderToken}`} className="btn inline-block mb-4">Track Your Order</a>
           )}
@@ -1197,7 +1201,7 @@ function Footer({ settings }: any) {
                   R
                 </div>
               )}
-              <h3 className="text-xl font-bold tracking-tight">RobRun</h3>
+              <h3 className="text-xl font-bold tracking-tight">{settings.site_name || 'SpoFex'}</h3>
             </div>
             <p className="muted text-sm">Premium gaming cheats and spoofer. Instant delivery, secure payments, 24/7 support.</p>
           </div>
@@ -1228,7 +1232,7 @@ function Footer({ settings }: any) {
           </div>
         </div>
         <div className="divider"></div>
-        <p className="muted text-sm text-center">© 2024 RobRun. All rights reserved.</p>
+        <p className="muted text-sm text-center">© 2024 {settings.site_name || 'SpoFex'}. All rights reserved.</p>
       </div>
     </footer>
   )

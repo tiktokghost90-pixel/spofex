@@ -2,6 +2,7 @@ export type Plan = { id?: number; label: string; value: number; price: number | 
 export type Product = { id: string; name: string; about: string; image: string; plans: Plan[] }
 
 export const DEFAULT_SETTINGS = {
+  site_name: 'SpoFex',
   discord_invite: '',
   discord_webhook: '',
   discord_username: '',

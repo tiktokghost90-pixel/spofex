@@ -73,6 +73,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
     const formData = new FormData(e.currentTarget)
     const newSettings = {
       ...settings,
+      site_name: formData.get('site_name') as string,
       discord_invite: formData.get('discord_invite') as string,
       discord_username: formData.get('discord_username') as string,
       admin_tag_name: formData.get('admin_tag_name') as string,
@@ -400,6 +401,10 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
             <h2 className="text-xl font-bold">Site Settings</h2>
             <div className="grid md:grid-cols-2 gap-4">
               <div>
+                <label className="block mb-2 text-sm font-medium">Site Name</label>
+                <input name="site_name" className="field" placeholder="SpoFex" defaultValue={settings.site_name || 'SpoFex'} />
+              </div>
+              <div>
                 <label className="block mb-2 text-sm font-medium">Discord Invite URL</label>
                 <input name="discord_invite" className="field" placeholder="https://discord.gg/..." defaultValue={settings.discord_invite || ''} />
               </div>
@@ -586,6 +591,10 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       </div>
                     </div>
                     <div className="grid md:grid-cols-4 gap-4 text-sm mt-3 pt-3 border-t border-[var(--border)]">
+                      <div>
+                        <p className="muted text-xs mb-1">Order ID</p>
+                        <p className="font-semibold font-mono text-xs break-all">{order.id}</p>
+                      </div>
                       <div>
                         <p className="muted text-xs mb-1">Discord</p>
                         <p className="font-semibold">{order.discord}</p>
