@@ -1052,7 +1052,17 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
                   </div>
                   <div className="flex-1">
                     <p className="font-semibold">Binance Pay</p>
-                    <p className="muted text-sm">Pay with Binance Pay</p>
+                    <p className="muted text-sm">
+                      Binance Pay ID:{' '}
+                      <button
+                        type="button"
+                        className="font-mono text-white hover:text-[var(--primary)] transition-colors"
+                        title="Click to copy"
+                        onClick={(e) => { e.preventDefault(); navigator.clipboard?.writeText(settings.binance_id); (e.target as HTMLElement).textContent = 'Copied!' }}
+                      >
+                        {settings.binance_id}
+                      </button>
+                    </p>
                   </div>
                 </label>
               )}
@@ -1076,7 +1086,17 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
                   </div>
                   <div className="flex-1">
                     <p className="font-semibold">USDT ({settings.usdt_network})</p>
-                    <p className="muted text-sm break-all">{settings.usdt_address}</p>
+                    <p className="muted text-sm">
+                      Address:{' '}
+                      <button
+                        type="button"
+                        className="font-mono text-white break-all hover:text-[var(--primary)] transition-colors text-left"
+                        title="Click to copy"
+                        onClick={(e) => { e.preventDefault(); navigator.clipboard?.writeText(settings.usdt_address); (e.target as HTMLElement).textContent = 'Copied!' }}
+                      >
+                        {settings.usdt_address}
+                      </button>
+                    </p>
                   </div>
                 </label>
               )}
