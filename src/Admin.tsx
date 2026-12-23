@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import {
   getAdminToken, setAdminToken, clearAdminToken,
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
-  adminAddPlan, adminTogglePlan, adminDeletePlan, adminPlanRole,
+  adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant,
   adminOrders, adminOrderStatus, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
@@ -31,7 +31,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       ])
       setProductsState((p.products || []).map((x: any) => ({
         id: x.id, name: x.name, about: x.about, image: x.image,
-        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible, role_id: pl.role_id })),
+        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible })),
       })))
       setSettingsState(s.settings || {})
       setBotStatus(s.bot_status || null)
@@ -89,6 +89,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       discord_orders_channel_id: formData.get('discord_orders_channel_id') as string,
       discord_admin_role_id: formData.get('discord_admin_role_id') as string,
       discord_ticket_category_id: formData.get('discord_ticket_category_id') as string,
+      discord_subscription_role_id: formData.get('discord_subscription_role_id') as string,
       require_server_member: formData.get('require_server_member') ? '1' : '0',
       auto_create_ticket: formData.get('auto_create_ticket') ? '1' : '0',
       auto_grant_role: formData.get('auto_grant_role') ? '1' : '0',
@@ -172,17 +173,6 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       const planId = res?.plan_id
       if (planId && stock > 0) await adminSetStock(planId, stock)
       setMsg('Plan added!')
-      await refresh()
-    } catch (e: any) {
-      setMsg('Failed: ' + e.message)
-    }
-  }
-
-  const updatePlanRole = async (planId: number | undefined, roleId: string) => {
-    if (!planId) return
-    try {
-      await adminPlanRole(planId, roleId.trim())
-      setMsg('Role ID saved!')
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
@@ -364,15 +354,6 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                             onBlur={(e) => updatePlanPrice(plan.id, parseFloat(e.target.value) || 0)} 
                           />
                         </div>
-                        <div>
-                          <label className="block text-xs muted mb-1">Role ID</label>
-                          <input 
-                            type="text" className="field text-sm py-2 w-32" 
-                            placeholder="Discord role ID"
-                            defaultValue={plan.role_id || ''} 
-                            onBlur={(e) => updatePlanRole(plan.id, e.target.value)} 
-                          />
-                        </div>
                         <button
                           type="button"
                           onClick={() => togglePlan(plan.id, !isOn)}
@@ -490,6 +471,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 orders_channel: 'Orders Channel ID',
                 admin_role: 'Admin Role ID',
                 ticket_category: 'Ticket Category ID',
+                subscription_role: 'Subscription Role ID',
                 bot_token: 'DISCORD_BOT_TOKEN secret',
                 public_key: 'DISCORD_PUBLIC_KEY secret',
                 application_id: 'DISCORD_APPLICATION_ID secret',
@@ -521,6 +503,10 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
               <div>
                 <label className="block mb-2 text-sm font-medium">Ticket Category ID</label>
                 <input name="discord_ticket_category_id" className="field" placeholder="Category for auto tickets" defaultValue={settings.discord_ticket_category_id || ''} />
+              </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">Subscription Role ID</label>
+                <input name="discord_subscription_role_id" className="field" placeholder="Role given for any active grant" defaultValue={settings.discord_subscription_role_id || ''} />
               </div>
               <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
                 <input type="checkbox" name="require_server_member" defaultChecked={settings.require_server_member === '1' || settings.require_server_member === 'true'} className="w-4 h-4" />

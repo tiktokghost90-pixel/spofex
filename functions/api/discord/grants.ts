@@ -22,7 +22,7 @@ export const planDurationSeconds = (plan: any): number => {
 
 // ---------- Core grant logic ----------
 
-// Gives the plan's Discord role to a member and records/extends a grant.
+// Gives the subscription Discord role to a member and records/extends a grant.
 // Never duplicates: an active grant for the same member+plan is extended.
 export const grantAccess = async (
   env: Env,
@@ -30,12 +30,13 @@ export const grantAccess = async (
 ) => {
   const s = await getDiscordSettings(env)
   if (!s.guildId) return { ok: false, error: 'Discord server not configured' }
+  if (!s.subscriptionRoleId) return { ok: false, error: 'Subscription role not configured — set it in admin settings' }
 
   const plan: any = await env.DB.prepare(
     'SELECT pl.*, p.name as product_name FROM plans pl JOIN products p ON pl.product_id = p.id WHERE pl.id = ?'
   ).bind(opts.planId).first()
   if (!plan) return { ok: false, error: 'Plan not found' }
-  if (!plan.role_id) return { ok: false, error: `No Discord role configured for "${plan.label}" — set it in admin` }
+  const roleId = s.subscriptionRoleId
 
   const now = Math.floor(Date.now() / 1000)
   let seconds: number
@@ -59,14 +60,14 @@ export const grantAccess = async (
       .bind(expiresAt, opts.orderId || null, existing.id).run()
   } else {
     await env.DB.prepare(
-      `INSERT INTO grants (member_id, discord_user, product_id, plan_id, role_id, order_id, starts_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(opts.memberId, opts.memberName || null, plan.product_id, opts.planId, plan.role_id, opts.orderId || null, now, expiresAt).run()
+      `INSERT INTO grants (member_id, discord_user, product_id, product_name, plan_id, plan_label, role_id, order_id, starts_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(opts.memberId, opts.memberName || null, plan.product_id, plan.product_name, opts.planId, plan.label, roleId, opts.orderId || null, now, expiresAt).run()
   }
 
   // Give the role (idempotent — Discord ignores duplicates)
   try {
-    await discordFetch(env, `/guilds/${s.guildId}/members/${opts.memberId}/roles/${plan.role_id}`, { method: 'PUT' })
+    await discordFetch(env, `/guilds/${s.guildId}/members/${opts.memberId}/roles/${roleId}`, { method: 'PUT' })
   } catch (e) {
     return { ok: false, error: `Grant saved but role assignment failed: ${e}` }
   }

@@ -1,4 +1,4 @@
-export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number; visible?: number; role_id?: string | null }
+export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number; visible?: number }
 export type Product = { id: string; name: string; about: string; image: string; plans: Plan[] }
 
 export const DEFAULT_SETTINGS = {
@@ -134,8 +134,6 @@ export const adminTogglePlan = (plan_id: number, visible: boolean) =>
   adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'toggle', plan_id, visible }) })
 export const adminDeletePlan = (plan_id: number) =>
   adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'delete', plan_id }) })
-export const adminPlanRole = (plan_id: number, role_id: string) =>
-  adminApi('plans', { method: 'POST', body: JSON.stringify({ action: 'role', plan_id, role_id }) })
 export const adminGrants = () => adminApi('grants')
 export const adminRevokeGrant = (id: number) =>
   adminApi('grants', { method: 'POST', body: JSON.stringify({ id }) })

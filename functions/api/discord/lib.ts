@@ -30,7 +30,7 @@ export const getSetting = async (env: Env, key: string): Promise<string> => {
 export const getDiscordSettings = async (env: Env) => {
   const keys = [
     'discord_guild_id', 'discord_orders_channel_id', 'discord_admin_role_id',
-    'discord_ticket_category_id', 'discord_invite',
+    'discord_ticket_category_id', 'discord_invite', 'discord_subscription_role_id',
     'require_server_member', 'auto_create_ticket', 'auto_grant_role',
   ]
   const placeholders = keys.map(() => '?').join(',')
@@ -46,6 +46,7 @@ export const getDiscordSettings = async (env: Env) => {
     requireMember: map.require_server_member === '1' || map.require_server_member === 'true',
     autoTicket: map.auto_create_ticket === '1' || map.auto_create_ticket === 'true',
     autoGrantRole: map.auto_grant_role === '1' || map.auto_grant_role === 'true',
+    subscriptionRoleId: map.discord_subscription_role_id || '',
   }
 }
 

@@ -35,7 +35,6 @@ async function mapProducts(env: Env, admin = false) {
         price_cents: pl.price_cents,
         stock: await stockCount(env, pl.id),
         visible: pl.visible,
-        role_id: pl.role_id ?? null,
       })
     }
     out.push({
@@ -116,14 +115,6 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         await env.DB.prepare(
           'UPDATE plans SET visible = ?, updated_at = unixepoch() WHERE id = ?'
         ).bind(visible ? 1 : 0, plan_id).run()
-        return json({ success: true })
-      }
-
-      if (op === 'role') {
-        const { plan_id, role_id } = body
-        if (!plan_id) return json({ error: 'plan_id required' }, 400)
-        await env.DB.prepare('UPDATE plans SET role_id = ?, updated_at = unixepoch() WHERE id = ?')
-          .bind(role_id ? String(role_id) : null, plan_id).run()
         return json({ success: true })
       }
 
@@ -229,7 +220,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     // ---------- GRANTS ----------
     if (action === 'grants' && method === 'GET') {
       const rows = await env.DB.prepare(
-        `SELECT g.*, pl.label as plan_label, p.name as product_name
+        `SELECT g.*, COALESCE(g.product_name, p.name) AS resolved_product, COALESCE(g.plan_label, pl.label) AS resolved_plan
          FROM grants g
          LEFT JOIN plans pl ON g.plan_id = pl.id
          LEFT JOIN products p ON g.product_id = p.id
@@ -241,8 +232,8 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           id: g.id,
           member_id: g.member_id,
           discord_user: g.discord_user,
-          product: g.product_name,
-          plan: g.plan_label,
+          product: g.resolved_product || g.product_name,
+          plan: g.resolved_plan || g.plan_label,
           role_id: g.role_id,
           expires_at: g.expires_at,
           active: !g.revoked && g.expires_at > now,
@@ -268,6 +259,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         orders_channel: !!settings.discord_orders_channel_id,
         admin_role: !!settings.discord_admin_role_id,
         ticket_category: !!settings.discord_ticket_category_id,
+        subscription_role: !!settings.discord_subscription_role_id,
         bot_token: !!(env as any).DISCORD_BOT_TOKEN,
         public_key: !!(env as any).DISCORD_PUBLIC_KEY,
         application_id: !!(env as any).DISCORD_APPLICATION_ID,
