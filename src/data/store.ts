@@ -69,7 +69,7 @@ export const createOrder = async (payload: {
   amount?: number
   quantity?: number
   proof_url?: string
-}): Promise<{ order_id: string; order_token: string; amount: number; status: string }> => {
+}): Promise<{ order_id: string; order_number?: string; order_token: string; amount: number; status: string }> => {
   return api('/api/orders', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

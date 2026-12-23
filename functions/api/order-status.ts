@@ -7,7 +7,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
   if (!token) return Response.json({ error: 'token required' }, { status: 400 })
 
   const order = await env.DB.prepare(
-    `SELECT o.id, o.status, o.created_at, p.name as product_name, pl.label as plan_label
+    `SELECT o.id, o.short_id, o.status, o.created_at, p.name as product_name, pl.label as plan_label
      FROM orders o
      JOIN products p ON o.product_id = p.id
      JOIN plans pl ON o.plan_id = pl.id
@@ -24,6 +24,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
 
   return Response.json({
     id: order.id,
+    order_number: order.short_id || order.id,
     status: order.status,
     product: order.product_name,
     plan: order.plan_label,

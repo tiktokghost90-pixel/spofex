@@ -21,6 +21,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [grants, setGrants] = useState<any[]>([])
   const [botStatus, setBotStatus] = useState<any>(null)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
+  const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'expired' | 'revoked'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
 
@@ -592,8 +593,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                     </div>
                     <div className="grid md:grid-cols-4 gap-4 text-sm mt-3 pt-3 border-t border-[var(--border)]">
                       <div>
-                        <p className="muted text-xs mb-1">Order ID</p>
-                        <p className="font-semibold font-mono text-xs break-all">{order.id}</p>
+                        <p className="muted text-xs mb-1">Order</p>
+                        <p className="font-semibold font-mono text-sm">#{order.short_id || order.id}</p>
                       </div>
                       <div>
                         <p className="muted text-xs mb-1">Discord</p>
@@ -635,12 +636,24 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
           </div>
         )}
 
-        {tab === 'grants' && (
+        {tab === 'grants' && (() => {
+          const grantStatus = (g: any) => (g.active ? 'active' : g.revoked ? 'revoked' : 'expired')
+          const visibleGrants = grants.filter((g: any) => grantFilter === 'all' || grantStatus(g) === grantFilter)
+          return (
           <div className="space-y-4">
-            <h2 className="text-xl font-bold">Access Grants ({grants.filter(g => g.active).length} active)</h2>
-            {grants.length === 0 ? <p className="muted">No grants yet</p> : (
+            <div className="flex justify-between items-center flex-wrap gap-3">
+              <h2 className="text-xl font-bold">Access Grants ({grants.filter(g => g.active).length} active)</h2>
+              <div className="flex gap-2">
+                {(['all', 'active', 'expired', 'revoked'] as const).map((f) => (
+                  <button key={f} className={`btn py-2 px-3 text-sm ${grantFilter === f ? '' : 'btn-outline'}`} onClick={() => setGrantFilter(f)}>
+                    {f[0].toUpperCase() + f.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {visibleGrants.length === 0 ? <p className="muted">{grants.length === 0 ? 'No grants yet' : 'No grants match this filter'}</p> : (
               <div className="space-y-3">
-                {grants.map((g: any) => (
+                {visibleGrants.map((g: any) => (
                   <div key={g.id} className={`panel p-4 ${g.active ? '' : 'opacity-50'}`}>
                     <div className="grid md:grid-cols-5 gap-4 text-sm items-center">
                       <div>
@@ -660,9 +673,14 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                         <p className="font-semibold">{g.expires_at ? new Date(g.expires_at * 1000).toLocaleString() : 'N/A'}</p>
                       </div>
                       <div className="flex items-center gap-2">
-                        <span className={`text-xs font-semibold px-2 py-1 rounded ${g.active ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}>
+                        <button
+                          type="button"
+                          onClick={() => setGrantFilter(grantStatus(g))}
+                          title="Click to filter by this status"
+                          className={`text-xs font-semibold px-2 py-1 rounded cursor-pointer ${g.active ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}
+                        >
                           {g.active ? 'Active' : g.revoked ? 'Revoked' : 'Expired'}
-                        </span>
+                        </button>
                         {g.active && (
                           <button className="text-xs text-red-400 hover:underline" onClick={() => revokeGrant(g.id)}>Revoke</button>
                         )}
@@ -673,7 +691,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
               </div>
             )}
           </div>
-        )}
+          )
+        })()}
 
         {tab === 'coupons' && (
           <div className="space-y-6">

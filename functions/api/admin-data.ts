@@ -181,6 +181,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       return json({
         orders: orders.results.map((o: any) => ({
           id: o.id,
+          short_id: o.short_id || o.id,
           product: o.product_name,
           plan: o.plan_label,
           price: o.amount_cents / 100,

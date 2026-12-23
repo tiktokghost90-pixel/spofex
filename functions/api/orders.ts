@@ -160,6 +160,17 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       proofUrl
     ).run()
 
+    // Short human-friendly order number (BH-0001) — UUID stays internal.
+    // Wrapped so orders still work if migration 0008 hasn't been applied yet.
+    let shortId = ''
+    try {
+      const row = await env.DB.prepare('SELECT rowid FROM orders WHERE id = ?').bind(orderId).first<any>()
+      shortId = `BH-${String(row?.rowid || 0).padStart(4, '0')}`
+      await env.DB.prepare('UPDATE orders SET short_id = ? WHERE id = ?').bind(shortId, orderId).run()
+    } catch (e) {
+      console.error('short_id assignment failed (migration 0008 pending?):', e)
+    }
+
     // Notify Discord via the bot (order message with Accept/Reject buttons)
     try {
       const absoluteProof = proofUrl ? new URL(proofUrl, request.url).href : null
@@ -171,6 +182,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     return new Response(JSON.stringify({
       success: true,
       order_id: orderId,
+      order_number: shortId || orderId,
       order_token: orderToken,
       amount: amountCents / 100,
       status: 'pending'

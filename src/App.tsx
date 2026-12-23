@@ -846,7 +846,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           quantity: item.quantity,
           proof_url: idx === 0 ? proofUrl : undefined,
         })
-        if (!firstToken) { firstToken = order.order_token; setPlacedOrderId(order.order_id) }
+        if (!firstToken) { firstToken = order.order_token; setPlacedOrderId(order.order_number || order.order_id) }
       }
 
       setOrderToken(firstToken)
@@ -878,7 +878,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           <h2 className="text-2xl font-bold mb-3">Order Submitted!</h2>
           <p className="muted mb-6">Your order has been received. We'll process it and deliver your codes shortly.</p>
           {placedOrderId && (
-            <p className="mb-4 text-sm">Order ID: <span className="font-mono font-semibold select-all">{placedOrderId}</span></p>
+            <p className="mb-4 text-sm">Order <span className="font-mono font-semibold">#{placedOrderId}</span></p>
           )}
           {orderToken && (
             <a href={`#order/${orderToken}`} className="btn inline-block mb-4">Track Your Order</a>

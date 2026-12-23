@@ -334,6 +334,11 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
   const rawBody = await request.text()
 
   if (!signature || !timestamp || !(await verifySignature(env, signature, timestamp, rawBody))) {
+    console.warn('Interaction rejected: invalid/missing signature', {
+      hasSignature: !!signature,
+      hasTimestamp: !!timestamp,
+      hasPublicKey: !!((env as any).DISCORD_PUBLIC_KEY || '').trim(),
+    })
     return json({ error: 'Invalid request signature' }, 401)
   }
 

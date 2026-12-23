@@ -73,7 +73,7 @@ export const orderEmbed = (order: any, opts?: { status?: string; proofUrl?: stri
     { name: 'Quantity', value: String(order.quantity || 1), inline: true },
     { name: 'Discord', value: order.discord || 'N/A', inline: true },
     { name: 'Payment', value: order.payment_method || 'N/A', inline: true },
-    { name: 'Order ID', value: order.id, inline: false },
+    { name: 'Order', value: order.short_id || order.id, inline: false },
   ]
   if (order.tx_id) fields.push({ name: 'TX ID', value: order.tx_id, inline: false })
   if (opts?.proofUrl) fields.push({ name: 'Receipt', value: `[View receipt](${opts.proofUrl})`, inline: false })
@@ -214,10 +214,10 @@ export const createTicketForOrder = async (env: Env, order: any, origin?: string
   const channel: any = await discordFetch(env, `/guilds/${s.guildId}/channels`, {
     method: 'POST',
     body: JSON.stringify({
-      name: `order-${order.id}`,
+      name: `order-${order.short_id || order.id}`,
       type: 0,
       parent_id: s.ticketCategoryId || undefined,
-      topic: `Order ${order.id} — ${order.discord || 'customer'}`,
+      topic: `Order ${order.short_id || order.id} — ${order.discord || 'customer'}`,
       permission_overwrites: overwrites,
     }),
   })
