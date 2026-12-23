@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessagePaid } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessagePaid, getOrderItems } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole } from './grants'
 
 const hexToBytes = (hex: string) => {
@@ -261,16 +261,24 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         // Reflect Paid on the #orders message too
         await markOrderMessagePaid(env, orderId)
 
-        // Give the role + subscription grant for the verified member
+        // Give the role + subscription grant for every plan in the order
         let grantNote = ''
         if (order.discord_member_id) {
-          const g = await grantAccess(env, {
-            memberId: order.discord_member_id,
-            memberName: order.discord,
-            planId: order.plan_id,
-            orderId,
-          })
-          if (!g.ok) grantNote = `\n⚠️ Role grant failed: ${g.error}`
+          const items = await getOrderItems(env, orderId)
+          const planIds = items?.length
+            ? [...new Set(items.map((i: any) => i.plan_id))]
+            : [order.plan_id]
+          const errors: string[] = []
+          for (const planId of planIds) {
+            const g = await grantAccess(env, {
+              memberId: order.discord_member_id,
+              memberName: order.discord,
+              planId,
+              orderId,
+            })
+            if (!g.ok) errors.push(g.error || 'grant failed')
+          }
+          if (errors.length) grantNote = `\n⚠️ Role grant failed: ${errors.join('; ')}`
         } else {
           grantNote = '\n_No verified Discord member on this order — role not assigned._'
         }

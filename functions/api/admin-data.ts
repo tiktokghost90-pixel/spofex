@@ -172,7 +172,8 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     // ---------- ORDERS ----------
     if (action === 'orders' && method === 'GET') {
       const orders = await env.DB.prepare(
-        `SELECT o.*, p.name as product_name, pl.label as plan_label
+        `SELECT o.*, p.name as product_name, pl.label as plan_label,
+                (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) as item_count
          FROM orders o
          JOIN products p ON o.product_id = p.id
          JOIN plans pl ON o.plan_id = pl.id
@@ -184,6 +185,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           short_id: o.short_id || o.id,
           product: o.product_name,
           plan: o.plan_label,
+          items: o.item_count || 1,
           price: o.amount_cents / 100,
           discord: o.discord,
           method: o.payment_method,

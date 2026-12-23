@@ -2,36 +2,72 @@ import type { Env } from '../../types/env'
 import { checkRateLimit, getClientIP } from './utils/rate-limit'
 import { getDiscordSettings, findMemberByUsername, postOrderToDiscord } from './discord/lib'
 
+const json = (body: any, status = 200) =>
+  Response.json(body, { status, headers: { 'Content-Type': 'application/json' } })
+
 export async function onRequestPost({ request, env }: { request: Request; env: Env }) {
   try {
     const ip = getClientIP(request)
-    
+
     // Rate limiting: 10 orders per minute per IP
     if (!checkRateLimit(ip, 10, 60000)) {
-      return new Response(JSON.stringify({ error: 'Too many requests' }), {
-        status: 429,
-        headers: { 'Content-Type': 'application/json' }
-      })
+      return json({ error: 'Too many requests' }, 429)
     }
 
     const body: any = await request.json()
-    const { product_id, plan_id, discord, email, payment_method, tx_id, coupon_code, amount } = body
+    const { discord, email, payment_method, tx_id, coupon_code, amount } = body
     const proofUrl = typeof body.proof_url === 'string' && body.proof_url.startsWith('/api/proof/') ? body.proof_url : null
-    const quantity = Math.floor(Number(body.quantity) || 1)
 
-    // Validate required fields
-    if (!product_id || !plan_id || !discord || !payment_method) {
-      return new Response(JSON.stringify({ error: 'Missing required fields' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
+    // Normalize items: new clients send `items`, old clients send product_id/plan_id/quantity
+    let rawItems: any[] = []
+    if (Array.isArray(body.items) && body.items.length > 0) {
+      rawItems = body.items
+    } else if (body.product_id && body.plan_id) {
+      rawItems = [{ product_id: body.product_id, plan_id: body.plan_id, quantity: body.quantity }]
+    }
+    if (!rawItems.length || rawItems.length > 20) {
+      return json({ error: 'Missing required fields' }, 400)
+    }
+
+    // Validate + price every item server-side (never trust the browser)
+    const items: any[] = []
+    let expectedAmount = 0
+    for (const raw of rawItems) {
+      const planId = Math.floor(Number(raw.plan_id))
+      const quantity = Math.floor(Number(raw.quantity) || 1)
+      if (!raw.product_id || !planId || quantity < 1 || quantity > 10) {
+        return json({ error: 'Invalid items' }, 400)
+      }
+      const plan = await env.DB.prepare(
+        'SELECT p.*, prod.name as product_name FROM plans p JOIN products prod ON p.product_id = prod.id WHERE p.id = ? AND p.visible = 1 AND prod.visible = 1'
+      ).bind(planId).first<any>()
+      if (!plan || plan.product_id !== raw.product_id) {
+        return json({ error: 'Plan not found' }, 404)
+      }
+      const stockResult = await env.DB.prepare(
+        'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
+      ).bind(planId).first<any>()
+      if ((stockResult?.count || 0) < quantity) {
+        return json({ error: `Out of stock: ${plan.product_name} — ${plan.label}` }, 400)
+      }
+      expectedAmount += plan.price_cents * quantity
+      items.push({
+        product_id: plan.product_id,
+        product_name: plan.product_name,
+        plan_id: planId,
+        plan_label: plan.label,
+        quantity,
+        price_cents: plan.price_cents,
       })
     }
 
-    if (quantity < 1 || quantity > 10) {
-      return new Response(JSON.stringify({ error: 'Invalid quantity' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      })
+    // Verify client-sent total matches server-side subtotal (pre-discount)
+    if (amount != null && Math.abs(Number(amount) * 100 - expectedAmount) > 1) {
+      return json({ error: 'Invalid amount' }, 400)
+    }
+
+    if (!discord || !payment_method) {
+      return json({ error: 'Missing required fields' }, 400)
     }
 
     // Discord server membership check (when enabled)
@@ -39,64 +75,22 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     let discordMemberId: string | null = null
     if (discordCfg.requireMember && payment_method !== 'other') {
       if (!discordCfg.guildId) {
-        return new Response(JSON.stringify({ error: 'Server membership check is not configured' }), {
-          status: 500, headers: { 'Content-Type': 'application/json' }
-        })
+        return json({ error: 'Server membership check is not configured' }, 500)
       }
       // Stricter limits on the member lookup to prevent username enumeration
       if (!checkRateLimit(`member:${ip}`, 10, 60000) || !checkRateLimit(`member:${discordCfg.guildId}:${discord.trim().toLowerCase()}`, 5, 60000)) {
-        return new Response(JSON.stringify({ error: 'Too many requests' }), {
-          status: 429, headers: { 'Content-Type': 'application/json' }
-        })
+        return json({ error: 'Too many requests' }, 429)
       }
       try {
         const member = await findMemberByUsername(env, discordCfg.guildId, discord)
         if (!member?.user?.id) {
-          return new Response(JSON.stringify({ error: 'not_in_server' }), {
-            status: 403, headers: { 'Content-Type': 'application/json' }
-          })
+          return json({ error: 'not_in_server' }, 403)
         }
         discordMemberId = member.user.id
       } catch (e) {
         console.error('Member lookup failed:', e)
-        return new Response(JSON.stringify({ error: 'Could not verify server membership, try again' }), {
-          status: 502, headers: { 'Content-Type': 'application/json' }
-        })
+        return json({ error: 'Could not verify server membership, try again' }, 502)
       }
-    }
-
-    // Get plan details from database (never trust browser)
-    const plan = await env.DB.prepare(
-      'SELECT p.*, prod.name as product_name FROM plans p JOIN products prod ON p.product_id = prod.id WHERE p.id = ? AND p.visible = 1 AND prod.visible = 1'
-    ).bind(plan_id).first<any>()
-
-    if (!plan) {
-      return new Response(JSON.stringify({ error: 'Plan not found' }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json' }
-      })
-    }
-
-    // Verify amount matches server-side price (price × quantity)
-    const expectedAmount = plan.price_cents * quantity
-    if (amount && Math.abs(amount * 100 - expectedAmount) > 1) {
-      return new Response(JSON.stringify({ error: 'Invalid amount' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      })
-    }
-
-    // Check stock availability
-    const stockResult = await env.DB.prepare(
-      'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-    ).bind(plan_id).first<any>()
-
-    const availableStock = stockResult?.count || 0
-    if (availableStock < quantity) {
-      return new Response(JSON.stringify({ error: 'Out of stock' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      })
     }
 
     // Apply coupon discount if provided (validate on server)
@@ -105,41 +99,31 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       const coupon = await env.DB.prepare(
         'SELECT * FROM coupons WHERE code = ? AND active = 1'
       ).bind(coupon_code).first<any>()
-      
       if (coupon) {
-        discountAmount = Math.floor(plan.price_cents * quantity * (coupon.discount_percent / 100))
+        discountAmount = Math.floor(expectedAmount * (coupon.discount_percent / 100))
       }
     }
 
-    const amountCents = plan.price_cents * quantity - discountAmount
+    const amountCents = expectedAmount - discountAmount
+    const totalQuantity = items.reduce((s, i) => s + i.quantity, 0)
 
-    // Check for duplicate transaction ID with UNIQUE constraint
+    // Check for duplicate transaction ID
     if (tx_id) {
-      try {
-        const existingOrder = await env.DB.prepare(
-          'SELECT id FROM orders WHERE tx_id = ?'
-        ).bind(tx_id).first<any>()
-
-        if (existingOrder) {
-          return new Response(JSON.stringify({ error: 'Transaction ID already used' }), {
-            status: 400,
-            headers: { 'Content-Type': 'application/json' }
-          })
-        }
-      } catch (error) {
-        // UNIQUE constraint violation
-        return new Response(JSON.stringify({ error: 'Transaction ID already used' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json' }
-        })
+      const existingOrder = await env.DB.prepare(
+        'SELECT id FROM orders WHERE tx_id = ?'
+      ).bind(tx_id).first<any>()
+      if (existingOrder) {
+        return json({ error: 'Transaction ID already used' }, 400)
       }
     }
 
     // Generate cryptographically secure order ID and token
     const orderId = crypto.randomUUID()
     const orderToken = crypto.randomUUID() + crypto.randomUUID()
+    const first = items[0]
 
-    // Create order in database
+    // One order row (first item fills the legacy single-item columns for
+    // backward compatibility) + one order_items row per cart line.
     await env.DB.prepare(
       `INSERT INTO orders (id, email, discord, discord_member_id, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token, proof_image_url)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
@@ -148,9 +132,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       email || null,
       discord,
       discordMemberId,
-      plan.product_id,
-      plan_id,
-      quantity,
+      first.product_id,
+      first.plan_id,
+      totalQuantity,
       amountCents,
       payment_method,
       tx_id || null,
@@ -160,8 +144,21 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       proofUrl
     ).run()
 
+    const itemStmt = env.DB.prepare(
+      `INSERT INTO order_items (order_id, product_id, plan_id, quantity, price_cents, product_name, plan_label)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    try {
+      await env.DB.batch(items.map(i =>
+        itemStmt.bind(orderId, i.product_id, i.plan_id, i.quantity, i.price_cents, i.product_name, i.plan_label)
+      ))
+    } catch (e) {
+      // order_items table missing (migration pending) — order still valid,
+      // legacy columns carry the first item.
+      console.error('order_items insert failed:', e)
+    }
+
     // Short human-friendly order number (BH-0001) — UUID stays internal.
-    // Wrapped so orders still work if migration 0008 hasn't been applied yet.
     let shortId = ''
     try {
       const row = await env.DB.prepare('SELECT rowid FROM orders WHERE id = ?').bind(orderId).first<any>()
@@ -171,7 +168,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       console.error('short_id assignment failed (migration 0008 pending?):', e)
     }
 
-    // Notify Discord via the bot (order message with Accept/Reject buttons)
+    // One Discord message for the whole order
     try {
       const absoluteProof = proofUrl ? new URL(proofUrl, request.url).href : null
       await postOrderToDiscord(env, orderId, absoluteProof)
@@ -179,22 +176,16 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       console.error('Discord notification failed:', e)
     }
 
-    return new Response(JSON.stringify({
+    return json({
       success: true,
       order_id: orderId,
       order_number: shortId || orderId,
       order_token: orderToken,
       amount: amountCents / 100,
-      status: 'pending'
-    }), {
-      headers: { 'Content-Type': 'application/json' }
+      status: 'pending',
     })
-
   } catch (error) {
     console.error('Error creating order:', error)
-    return new Response(JSON.stringify({ error: 'Internal server error' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' }
-    })
+    return json({ error: 'Internal server error' }, 500)
   }
 }

@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, getOrderItems } from './lib'
 
 // ---------- Duration helpers ----------
 
@@ -47,13 +47,15 @@ export const grantAccess = async (
   }
   if (seconds <= 0) return { ok: false, error: 'Invalid duration' }
 
-  // Existing active grant for this member+plan? Extend it instead of duplicating.
+  // Existing active grant for this member+plan? The role duration is the
+  // LONGEST expiry, never the sum: a shorter/older purchase can't reduce or
+  // stack on top of a longer active grant.
   const existing: any = await env.DB.prepare(
-    `SELECT * FROM grants WHERE member_id = ? AND plan_id = ? AND revoked = 0 AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`
+    `SELECT * FROM grants WHERE member_id = ? AND plan_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`
   ).bind(opts.memberId, opts.planId, now).first()
 
-  const base = existing ? Math.max(now, existing.expires_at) : now
-  const expiresAt = base + seconds
+  const newExpiry = now + seconds
+  const expiresAt = existing ? Math.max(existing.expires_at, newExpiry) : newExpiry
 
   if (existing) {
     await env.DB.prepare('UPDATE grants SET expires_at = ?, order_id = COALESCE(?, order_id) WHERE id = ?')
@@ -195,17 +197,24 @@ export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: s
   if (s.autoGrantRole) {
     const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
     if (order?.discord_member_id) {
-      try {
-        const g = await grantAccess(env, {
-          memberId: order.discord_member_id,
-          memberName: order.discord,
-          planId: order.plan_id,
-          orderId,
-        })
-        if (!g.ok) (result as any).grantError = g.error
-      } catch (e) {
-        console.error('Auto-grant on accept failed:', e)
-        ;(result as any).grantError = e instanceof Error ? e.message : String(e)
+      // Grant every plan in the order (multi-item orders have order_items)
+      const items = await getOrderItems(env, orderId)
+      const planIds = items?.length
+        ? [...new Set(items.map((i: any) => i.plan_id))]
+        : [order.plan_id]
+      for (const planId of planIds) {
+        try {
+          const g = await grantAccess(env, {
+            memberId: order.discord_member_id,
+            memberName: order.discord,
+            planId,
+            orderId,
+          })
+          if (!g.ok) (result as any).grantError = g.error
+        } catch (e) {
+          console.error('Auto-grant on accept failed:', e)
+          ;(result as any).grantError = e instanceof Error ? e.message : String(e)
+        }
       }
     }
   }

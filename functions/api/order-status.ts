@@ -22,12 +22,26 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
     code = c?.code ?? null
   }
 
+  // Multi-item orders: list every item; legacy orders fall back to product/plan
+  let items: any[] | null = null
+  try {
+    const rows = await env.DB.prepare(
+      `SELECT oi.quantity, p.name as product, pl.label as plan
+       FROM order_items oi
+       JOIN products p ON oi.product_id = p.id
+       JOIN plans pl ON oi.plan_id = pl.id
+       WHERE oi.order_id = ? ORDER BY oi.id`
+    ).bind(order.id).all<any>()
+    if (rows.results.length) items = rows.results
+  } catch { /* order_items may not exist yet */ }
+
   return Response.json({
     id: order.id,
     order_number: order.short_id || order.id,
     status: order.status,
     product: order.product_name,
     plan: order.plan_label,
+    items,
     code,
     created_at: order.created_at,
   })

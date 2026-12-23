@@ -65,22 +65,64 @@ export const findMemberByUsername = async (env: Env, guildId: string, username: 
 
 // ---------- Orders ----------
 
-export const orderEmbed = (order: any, opts?: { status?: string; proofUrl?: string }) => {
-  const fields: any[] = [
-    { name: 'Product', value: order.product_name || order.product || 'N/A', inline: true },
-    { name: 'Plan', value: order.plan_label || order.plan || 'N/A', inline: true },
+// Items belonging to an order. Returns null for legacy orders with no
+// order_items rows — callers fall back to the order's own columns.
+export const getOrderItems = async (env: Env, orderId: string) => {
+  try {
+    const rows = await env.DB.prepare(
+      `SELECT oi.*, p.name as product_name, pl.label as plan_label
+       FROM order_items oi
+       JOIN products p ON oi.product_id = p.id
+       JOIN plans pl ON oi.plan_id = pl.id
+       WHERE oi.order_id = ? ORDER BY oi.id`
+    ).bind(orderId).all<any>()
+    return rows.results.length ? rows.results : null
+  } catch {
+    return null
+  }
+}
+
+// Fallback single "item" view for legacy orders without order_items rows.
+const orderAsItems = (order: any) => [{
+  product_id: order.product_id,
+  product_name: order.product_name || order.product || 'N/A',
+  plan_id: order.plan_id,
+  plan_label: order.plan_label || order.plan || 'N/A',
+  quantity: order.quantity || 1,
+  price_cents: order.amount_cents || 0,
+}]
+
+export const orderEmbed = (order: any, opts?: { status?: string; proofUrl?: string; items?: any[] }) => {
+  const items = opts?.items?.length ? opts.items : null
+  const fields: any[] = []
+  if (items) {
+    fields.push({
+      name: 'Items',
+      value: items.slice(0, 15).map((i: any) =>
+        `• ${i.product_name || 'Item'} — ${i.plan_label || ''} ×${i.quantity}`
+      ).join('\n'),
+      inline: false,
+    })
+  } else {
+    fields.push(
+      { name: 'Product', value: order.product_name || order.product || 'N/A', inline: true },
+      { name: 'Plan', value: order.plan_label || order.plan || 'N/A', inline: true },
+    )
+  }
+  fields.push(
     { name: 'Price', value: `$${((order.amount_cents || 0) / 100).toFixed(2)}`, inline: true },
     { name: 'Quantity', value: String(order.quantity || 1), inline: true },
     { name: 'Discord', value: order.discord || 'N/A', inline: true },
     { name: 'Payment', value: order.payment_method || 'N/A', inline: true },
     { name: 'Order', value: order.short_id || order.id, inline: false },
-  ]
+  )
   if (order.tx_id) fields.push({ name: 'TX ID', value: order.tx_id, inline: false })
   if (opts?.proofUrl) fields.push({ name: 'Receipt', value: `[View receipt](${opts.proofUrl})`, inline: false })
   if (opts?.status) fields.push({ name: 'Status', value: opts.status, inline: true })
 
+  const multi = (opts?.items?.length || 0) > 1
   return {
-    title: `🛒 New Order — ${order.product_name || order.product || 'RobRun'}`,
+    title: multi ? '🛒 New Order' : `🛒 New Order — ${order.product_name || order.product || 'RobRun'}`,
     color: 0x8b5cf6,
     fields,
     timestamp: new Date().toISOString(),
@@ -109,7 +151,8 @@ export const postOrderToDiscord = async (env: Env, orderId: string, proofUrl?: s
   ).bind(orderId).first<any>()
   if (!order) return false
 
-  const embed = orderEmbed(order, { proofUrl: proofUrl || undefined })
+  const items = await getOrderItems(env, orderId)
+  const embed = orderEmbed(order, { proofUrl: proofUrl || undefined, items: items || undefined })
 
   // Ping the admin role so new orders get noticed. Customer input is never
   // mentioned — embeds don't ping, and content contains only the role mention.
@@ -142,10 +185,11 @@ export const markOrderMessagePaid = async (env: Env, orderId: string) => {
   ).bind(orderId).first()
   if (!order?.discord_message_id) return
   try {
+    const items = await getOrderItems(env, orderId)
     await discordFetch(env, `/channels/${s.ordersChannelId}/messages/${order.discord_message_id}`, {
       method: 'PATCH',
       body: JSON.stringify({
-        embeds: [orderEmbed(order, { status: '✅ Paid' })],
+        embeds: [orderEmbed(order, { status: '✅ Paid', items: items || undefined })],
         components: [],
       }),
     })
@@ -156,13 +200,26 @@ export const markOrderMessagePaid = async (env: Env, orderId: string) => {
 
 // ---------- Order status transitions ----------
 
-const assignCode = async (env: Env, order: any) => {
-  const code = await env.DB.prepare(
-    `UPDATE codes SET status = 'sold', order_id = ?, sold_at = unixepoch()
-     WHERE id = (SELECT id FROM codes WHERE plan_id = ? AND status = 'available' LIMIT 1)
-     RETURNING code`
-  ).bind(order.id, order.plan_id).first<any>()
-  return code?.code ?? null
+// Reserve codes so stock can't be oversold — one set per order item
+// (quantity codes for each plan). Codes are never exposed; delivery is manual.
+const assignCodesForOrder = async (env: Env, orderId: string, order: any) => {
+  const items = await getOrderItems(env, orderId)
+  const list = items?.length ? items : orderAsItems(order)
+  for (const item of list) {
+    const qty = Math.max(1, Math.floor(Number(item.quantity) || 1))
+    const avail = await env.DB.prepare(
+      `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' LIMIT ?`
+    ).bind(item.plan_id, qty).all<any>()
+    if (avail.results.length < qty) {
+      return { ok: false as const, error: `No codes available for ${item.plan_label || item.product_name || 'this plan'}` }
+    }
+    for (const c of avail.results) {
+      await env.DB.prepare(
+        `UPDATE codes SET status = 'sold', order_id = ?, sold_at = unixepoch() WHERE id = ? AND status = 'available'`
+      ).bind(orderId, c.id).run()
+    }
+  }
+  return { ok: true as const }
 }
 
 // Shared accept/reject logic used by buttons AND the admin panel.
@@ -172,12 +229,9 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
   if (!order) return { ok: false, error: 'Order not found' }
   if (order.status !== 'pending') return { ok: true, already: true, status: order.status }
 
-  let code: string | null = null
   if (status === 'paid') {
-    // Reserve a code so stock can't be oversold — never exposed anywhere,
-    // delivery is manual.
-    code = await assignCode(env, order)
-    if (!code) return { ok: false, error: 'No codes available for this plan' }
+    const codes = await assignCodesForOrder(env, orderId, order)
+    if (!codes.ok) return { ok: false, error: codes.error }
   }
 
   await env.DB.prepare(
@@ -277,11 +331,13 @@ export const createTicketForOrder = async (env: Env, order: any, origin?: string
         components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }],
       }]
 
+  const items = await getOrderItems(env, order.id)
+
   await discordFetch(env, `/channels/${channel.id}/messages`, {
     method: 'POST',
     body: JSON.stringify({
       content,
-      embeds: [orderEmbed(order, { status: statusLabel, proofUrl: proofUrl?.startsWith('http') ? proofUrl : undefined })],
+      embeds: [orderEmbed(order, { status: statusLabel, proofUrl: proofUrl?.startsWith('http') ? proofUrl : undefined, items: items || undefined })],
       components,
       // Never echo customer input or codes — delivery is manual
       allowed_mentions: { parse: [], roles: s.adminRoleId ? [s.adminRoleId] : [] },

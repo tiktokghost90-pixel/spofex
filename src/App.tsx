@@ -734,6 +734,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
   const [discount, setDiscount] = useState(0)
   const [couponValid, setCouponValid] = useState<boolean | null>(null)
   const [buyNowItems, setBuyNowItems] = useState<CartItem[]>([])
+  const [placedItems, setPlacedItems] = useState<CartItem[]>([])
 
   // Check for buy now item on mount
   useEffect(() => {
@@ -750,6 +751,44 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
 
   // Combine cart items with buy now item if cart is empty
   const checkoutItems = items.length > 0 ? items : buyNowItems
+
+  // Order confirmed — show this BEFORE the empty-cart check, because the
+  // cart is cleared on success and checkoutItems becomes empty.
+  if (success) {
+    return (
+      <div className="wrap py-12">
+        <div className="panel p-12 text-center max-w-lg mx-auto">
+          <motion.div
+            initial={{ scale: 0 }}
+            animate={{ scale: 1 }}
+            className="w-20 h-20 rounded-full bg-green-500/20 flex items-center justify-center mx-auto mb-6"
+          >
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="green" className="text-green-400"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+          </motion.div>
+          <h2 className="text-2xl font-bold mb-3">Order Confirmed!</h2>
+          <p className="muted mb-6">Your order has been received. We'll process it and deliver your codes shortly.</p>
+          {placedOrderId && (
+            <p className="mb-4 text-sm">Order <span className="font-mono font-semibold">#{placedOrderId}</span></p>
+          )}
+          {placedItems.length > 0 && (
+            <div className="text-left mb-6 space-y-2">
+              {placedItems.map((item, i) => (
+                <div key={i} className="flex justify-between text-sm border-b border-[var(--border)] pb-2 last:border-0">
+                  <span>{item.name} — {item.duration} × {item.quantity}</span>
+                  <span className="font-semibold">${(item.price * item.quantity).toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {orderToken && (
+            <a href={`#order/${orderToken}`} className="btn inline-block mb-4">Track Your Order</a>
+          )}
+          <br />
+          <a href="#" className="btn btn-outline">Return to Store</a>
+        </div>
+      </div>
+    )
+  }
 
   // Handle empty cart
   if (checkoutItems.length === 0) {
@@ -805,6 +844,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault()
+    if (processing) return // block double submits
     setOrderError('')
     setNeedsJoin(false)
 
@@ -832,24 +872,28 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
         proofUrl = `/api/proof/${key}`
       }
 
-      let firstToken = ''
-      for (const [idx, item] of checkoutItems.entries()) {
+      // One order for the whole checkout — all cart items in a single
+      // order_items set, one order number, one Discord message, one ticket.
+      for (const item of checkoutItems) {
         if (!item.planId) throw new Error('Missing plan information. Please re-add the item to your cart.')
-        const order = await createOrder({
-          product_id: item.productId,
-          plan_id: item.planId,
-          discord,
-          payment_method: selectedMethod,
-          tx_id: idx === 0 ? txid || undefined : undefined,
-          coupon_code: discount > 0 ? couponCode : undefined,
-          amount: item.price * item.quantity,
-          quantity: item.quantity,
-          proof_url: idx === 0 ? proofUrl : undefined,
-        })
-        if (!firstToken) { firstToken = order.order_token; setPlacedOrderId(order.order_number || order.order_id) }
       }
+      const order = await createOrder({
+        items: checkoutItems.map(item => ({
+          product_id: item.productId,
+          plan_id: item.planId!,
+          quantity: item.quantity,
+        })),
+        discord,
+        payment_method: selectedMethod,
+        tx_id: txid || undefined,
+        coupon_code: discount > 0 ? couponCode : undefined,
+        amount: subtotal,
+        proof_url: proofUrl,
+      })
 
-      setOrderToken(firstToken)
+      setPlacedOrderId(order.order_number || order.order_id)
+      setPlacedItems(checkoutItems)
+      setOrderToken(order.order_token)
       setProcessing(false)
       setSuccess(true)
       clearCart()
@@ -862,32 +906,6 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
       }
       setProcessing(false)
     }
-  }
-
-  if (success) {
-    return (
-      <div className="wrap py-12">
-        <div className="panel p-12 text-center max-w-lg mx-auto">
-          <motion.div 
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
-            className="w-20 h-20 rounded-full bg-green-500/20 flex items-center justify-center mx-auto mb-6"
-          >
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="green" className="text-green-400"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
-          </motion.div>
-          <h2 className="text-2xl font-bold mb-3">Order Submitted!</h2>
-          <p className="muted mb-6">Your order has been received. We'll process it and deliver your codes shortly.</p>
-          {placedOrderId && (
-            <p className="mb-4 text-sm">Order <span className="font-mono font-semibold">#{placedOrderId}</span></p>
-          )}
-          {orderToken && (
-            <a href={`#order/${orderToken}`} className="btn inline-block mb-4">Track Your Order</a>
-          )}
-          <br />
-          <a href="#" className="btn btn-outline">Return to Store</a>
-        </div>
-      </div>
-    )
   }
 
   const binanceAvailable = settings.binance_id

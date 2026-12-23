@@ -59,8 +59,9 @@ export const validateCoupon = async (code: string): Promise<{ valid: boolean; di
 }
 
 export const createOrder = async (payload: {
-  product_id: string
-  plan_id: number
+  items?: { product_id: string; plan_id: number; quantity: number }[]
+  product_id?: string
+  plan_id?: number
   discord: string
   email?: string
   payment_method: string

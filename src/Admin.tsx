@@ -596,8 +596,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                   <div key={idx} className="panel p-4">
                     <div className="grid md:grid-cols-4 gap-4 text-sm">
                       <div>
-                        <p className="muted text-xs mb-1">Product</p>
-                        <p className="font-semibold">{order.product}</p>
+                        <p className="muted text-xs mb-1">Product{(order.items || 1) > 1 ? 's' : ''}</p>
+                        <p className="font-semibold">{order.product}{(order.items || 1) > 1 ? ` +${order.items - 1} more` : ''}</p>
                       </div>
                       <div>
                         <p className="muted text-xs mb-1">Plan</p>
