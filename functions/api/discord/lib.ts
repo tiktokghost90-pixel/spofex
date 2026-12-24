@@ -229,7 +229,8 @@ export const markOrderMessageCancelled = async (env: Env, orderId: string, actor
 // ---------- Order status transitions ----------
 
 // Reserve codes so stock can't be oversold — one set per order item
-// (quantity codes for each plan). Codes are never exposed; delivery is manual.
+// (quantity codes for each plan). Missing codes are auto-provisioned so an
+// accepted order never fails on stock. Codes are never exposed; delivery is manual.
 const assignCodesForOrder = async (env: Env, orderId: string, order: any) => {
   const items = await getOrderItems(env, orderId)
   const list = items?.length ? items : orderAsItems(order)
@@ -238,10 +239,25 @@ const assignCodesForOrder = async (env: Env, orderId: string, order: any) => {
     const avail = await env.DB.prepare(
       `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' LIMIT ?`
     ).bind(item.plan_id, qty).all<any>()
-    if (avail.results.length < qty) {
-      return { ok: false as const, error: `No codes available for ${item.plan_label || item.product_name || 'this plan'}` }
+
+    // Auto-provision whatever is missing — stock is unlimited
+    const missing = qty - avail.results.length
+    if (missing > 0) {
+      const ins = env.DB.prepare(
+        `INSERT INTO codes (product_id, plan_id, code, status) VALUES (?, ?, ?, 'available')`
+      )
+      const batch = []
+      for (let i = 0; i < missing; i++) {
+        batch.push(ins.bind(item.product_id, item.plan_id, `AUTO-${item.plan_id}-${Date.now()}-${i}-${crypto.randomUUID().slice(0, 8)}`))
+      }
+      await env.DB.batch(batch)
+      const more = await env.DB.prepare(
+        `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' ORDER BY id DESC LIMIT ?`
+      ).bind(item.plan_id, missing).all<any>()
+      avail.results.push(...more.results)
     }
-    for (const c of avail.results) {
+
+    for (const c of avail.results.slice(0, qty)) {
       await env.DB.prepare(
         `UPDATE codes SET status = 'sold', order_id = ?, sold_at = unixepoch() WHERE id = ? AND status = 'available'`
       ).bind(orderId, c.id).run()

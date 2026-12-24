@@ -44,12 +44,6 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       if (!plan || plan.product_id !== raw.product_id) {
         return json({ error: 'Plan not found' }, 404)
       }
-      const stockResult = await env.DB.prepare(
-        'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-      ).bind(planId).first<any>()
-      if ((stockResult?.count || 0) < quantity) {
-        return json({ error: `Out of stock: ${plan.product_name} — ${plan.label}` }, 400)
-      }
       expectedAmount += plan.price_cents * quantity
       items.push({
         product_id: plan.product_id,
