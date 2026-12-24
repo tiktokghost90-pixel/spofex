@@ -1,5 +1,5 @@
 export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number; visible?: number }
-export type Product = { id: string; name: string; about: string; image: string; plans: Plan[] }
+export type Product = { id: string; name: string; about: string; image: string; plans: Plan[]; visible?: number; sort_order?: number }
 
 export const DEFAULT_SETTINGS = {
   site_name: 'SpoFex',

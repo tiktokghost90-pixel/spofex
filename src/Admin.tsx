@@ -233,10 +233,32 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   }
 
   const deleteProduct = async (id: string) => {
-    if (!confirm('Delete this product? It will be hidden from the store.')) return
+    if (!confirm('Delete this product? Products with orders or grants are hidden instead of deleted.')) return
     try {
-      await adminProductAction({ action: 'delete', id })
-      setMsg('Product deleted!')
+      const res: any = await adminProductAction({ action: 'delete', id })
+      setMsg(res?.hidden ? 'Product has orders/grants — hidden from the store (Restore to bring back)' : 'Product deleted!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const restoreProduct = async (id: string) => {
+    try {
+      await adminProductAction({ action: 'restore', id })
+      setMsg('Product restored!')
+      await refresh()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const updateSortOrder = async (p: any, value: string) => {
+    const n = Math.floor(Number(value))
+    if (!Number.isFinite(n) || n === (p.sort_order ?? 0)) return
+    try {
+      await adminProductAction({ action: 'update', id: p.id, name: p.name, about: p.about, image: p.image, sort_order: n })
+      setMsg('Product order updated')
       await refresh()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
@@ -359,10 +381,27 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
             <div className="space-y-4">
               <h2 className="text-xl font-bold">Products ({products.length})</h2>
               {products.map((p) => (
-                <form key={p.id} onSubmit={editProduct} className="panel p-5 space-y-4">
+                <form key={p.id} onSubmit={editProduct} className={`panel p-5 space-y-4 ${p.visible === 0 ? 'opacity-60' : ''}`}>
                   <div className="flex justify-between items-start">
-                    <h3 className="text-lg font-bold">{p.name}</h3>
-                    <button type="button" className="muted hover:text-red-400 text-sm px-3 py-1 border border-[var(--border)] rounded-lg" onClick={() => deleteProduct(p.id)}>Delete</button>
+                    <div className="flex items-center gap-3">
+                      <h3 className="text-lg font-bold">{p.name}</h3>
+                      {p.visible === 0 && <span className="text-xs font-semibold px-2 py-1 rounded bg-red-500/20 text-red-400">Hidden</span>}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs muted">Order</label>
+                      <input
+                        type="number"
+                        className="field text-sm py-1 px-2 w-16"
+                        defaultValue={p.sort_order ?? 0}
+                        onBlur={(e) => updateSortOrder(p, e.target.value)}
+                        title="Lower number = shown first on the store"
+                      />
+                      {p.visible === 0 ? (
+                        <button type="button" className="text-xs text-green-400 hover:underline px-3 py-1 border border-[var(--border)] rounded-lg" onClick={() => restoreProduct(p.id)}>Restore</button>
+                      ) : (
+                        <button type="button" className="muted hover:text-red-400 text-sm px-3 py-1 border border-[var(--border)] rounded-lg" onClick={() => deleteProduct(p.id)}>Delete</button>
+                      )}
+                    </div>
                   </div>
                   <input name="product_id" className="field" defaultValue={p.id} readOnly />
                   <input name="product_name" className="field" placeholder="Product name" defaultValue={p.name} />

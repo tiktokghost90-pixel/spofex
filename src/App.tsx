@@ -501,7 +501,7 @@ function HomePage({ products, settings, loadError }: {
           <p className="muted py-8 text-center">No products available right now.</p>
         )}
         <div className="grid md:grid-cols-3 gap-6">
-          {products.slice(0, 3).map((product: Product, i: number) => (
+          {products.map((product: Product, i: number) => (
             <motion.div
               key={product.id}
               initial={{ opacity: 0, y: 20 }}

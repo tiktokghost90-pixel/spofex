@@ -19,7 +19,7 @@ const stockCount = async (env: Env, planId: number) => {
 }
 
 async function mapProducts(env: Env, admin = false) {
-  const products = await env.DB.prepare('SELECT * FROM products ORDER BY created_at').all<any>()
+  const products = await env.DB.prepare('SELECT * FROM products ORDER BY sort_order ASC, created_at ASC').all<any>()
   const out = []
   for (const p of products.results) {
     const plans = await env.DB.prepare(
@@ -43,6 +43,7 @@ async function mapProducts(env: Env, admin = false) {
       about: p.description ?? p.about ?? '',
       image: p.image_url ?? p.image ?? '',
       visible: p.visible,
+      sort_order: p.sort_order ?? 0,
       plans: mappedPlans,
     })
   }
@@ -66,9 +67,10 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
 
       if (op === 'create') {
         if (!id || !name) return json({ error: 'id and name required' }, 400)
+        const maxOrder = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM products').first<any>()
         await env.DB.prepare(
-          'INSERT INTO products (id, name, description, image_url) VALUES (?, ?, ?, ?)'
-        ).bind(id, name, about || '', image || '').run()
+          'INSERT INTO products (id, name, description, image_url, sort_order) VALUES (?, ?, ?, ?, ?)'
+        ).bind(id, name, about || '', image || '', maxOrder?.next || 1).run()
         const defaults = [
           ['1 Week', 1], ['2 Weeks', 2], ['1 Month', 4], ['Lifetime', 999],
         ]
@@ -81,15 +83,37 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         return json({ success: true })
       }
       if (op === 'update') {
+        const { sort_order } = body
         await env.DB.prepare(
-          'UPDATE products SET name = ?, description = ?, image_url = ?, updated_at = unixepoch() WHERE id = ?'
-        ).bind(name, about || '', image || '', id).run()
+          `UPDATE products SET name = ?, description = ?, image_url = ?, updated_at = unixepoch(),
+           sort_order = COALESCE(?, sort_order)
+           WHERE id = ?`
+        ).bind(name, about || '', image || '', sort_order != null ? Math.floor(Number(sort_order)) : null, id).run()
+        return json({ success: true })
+      }
+      if (op === 'restore') {
+        await env.DB.prepare('UPDATE products SET visible = 1, updated_at = unixepoch() WHERE id = ?').bind(id).run()
         return json({ success: true })
       }
       if (op === 'delete') {
+        // Hard-delete only when nothing references the product — orders and
+        // grants must keep their history (and orders.product_id has
+        // ON DELETE CASCADE, which would wipe orders!).
+        const refs = await env.DB.prepare(
+          `SELECT (SELECT COUNT(*) FROM orders WHERE product_id = ?) +
+                  (SELECT COUNT(*) FROM grants WHERE product_id = ?) +
+                  (SELECT COUNT(*) FROM order_items WHERE product_id = ?) AS c`
+        ).bind(id, id, id).first<any>()
+        if ((refs?.c || 0) === 0) {
+          await env.DB.prepare('DELETE FROM codes WHERE product_id = ?').bind(id).run()
+          await env.DB.prepare('DELETE FROM plans WHERE product_id = ?').bind(id).run()
+          await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run()
+          return json({ success: true, deleted: true })
+        }
+        // Has history → hide from store but keep the row
         await env.DB.prepare('UPDATE products SET visible = 0, updated_at = unixepoch() WHERE id = ?').bind(id).run()
         await env.DB.prepare('UPDATE plans SET visible = 0 WHERE product_id = ?').bind(id).run()
-        return json({ success: true })
+        return json({ success: true, hidden: true })
       }
       return json({ error: 'Unknown action' }, 400)
     }

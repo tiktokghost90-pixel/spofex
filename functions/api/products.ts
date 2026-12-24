@@ -8,7 +8,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
     if (productId) {
       // Get specific product with plans
       const product = await env.DB.prepare(
-        'SELECT * FROM products WHERE id = ? AND visible = 1'
+        'SELECT * FROM products WHERE id = ? AND visible = 1 ORDER BY sort_order ASC'
       ).bind(productId).first<any>()
 
       if (!product) {
@@ -43,9 +43,9 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
         headers: { 'Content-Type': 'application/json' }
       })
     } else {
-      // Get all products
+      // Get all products (manual sort_order first, then creation order)
       const products = await env.DB.prepare(
-        'SELECT * FROM products WHERE visible = 1'
+        'SELECT * FROM products WHERE visible = 1 ORDER BY sort_order ASC, created_at ASC'
       ).all()
 
       const productsWithPlans = await Promise.all(
