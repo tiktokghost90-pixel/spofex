@@ -447,13 +447,13 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
            WHERE o.id = ?`
         ).bind(orderId).first()
         const items = await getOrderItems(env, orderId)
-        const who = actor.name ? ` — verified by ${actor.name}` : ''
+        const who = actor.name ? ` — confirmed by ${actor.name}` : ''
         const embedStatus = status === 'paid' ? `✅ Paid${who}` : `❌ Cancelled${who}`
         const components = status === 'paid'
           ? [{
               type: 1,
               components: [
-                { type: 2, style: 3, label: '✅ Verified', custom_id: 'noop', disabled: true },
+                { type: 2, style: 3, label: '✅ Payment Confirmed', custom_id: 'noop', disabled: true },
                 { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
               ],
             }]

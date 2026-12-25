@@ -132,7 +132,7 @@ export const orderEmbed = (order: any, opts?: { status?: string; proofUrl?: stri
 const orderButtons = (orderId: string) => ({
   type: 1,
   components: [
-    { type: 2, style: 3, label: '✅ Accept', custom_id: `order_accept:${orderId}` },
+    { type: 2, style: 3, label: '✅ Confirm Payment - Deliver License', custom_id: `order_accept:${orderId}` },
     { type: 2, style: 4, label: '❌ Reject', custom_id: `order_reject:${orderId}` },
     { type: 2, style: 1, label: '🎫 Open ticket', custom_id: `order_ticket:${orderId}` },
   ],
@@ -207,11 +207,11 @@ export const markOrderMessagePaid = async (env: Env, orderId: string) => {
 // record who verified the order.
 export const markOrderMessageVerified = async (env: Env, orderId: string) => {
   const order: any = await env.DB.prepare('SELECT verified_by_name FROM orders WHERE id = ?').bind(orderId).first()
-  const who = order?.verified_by_name ? ` — verified by ${order.verified_by_name}` : ''
+  const who = order?.verified_by_name ? ` — confirmed by ${order.verified_by_name}` : ''
   await patchOrderMessage(env, orderId, `✅ Paid${who}`, [{
     type: 1,
     components: [
-      { type: 2, style: 3, label: '✅ Verified', custom_id: 'noop', disabled: true },
+      { type: 2, style: 3, label: '✅ Payment Confirmed', custom_id: 'noop', disabled: true },
       { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
     ],
   }])
@@ -274,8 +274,7 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
   if (order.status !== 'pending') return { ok: true, already: true, status: order.status }
 
   if (status === 'paid') {
-    const codes = await assignCodesForOrder(env, orderId, order)
-    if (!codes.ok) return { ok: false, error: codes.error }
+    await assignCodesForOrder(env, orderId, order)
   }
 
   if (status === 'paid') {
@@ -376,7 +375,7 @@ export const createTicketForOrder = async (env: Env, order: any, origin?: string
     ? [{
         type: 1,
         components: [
-          { type: 2, style: 3, label: '✅ Give access', custom_id: `ticket_grant:${order.id}` },
+          { type: 2, style: 3, label: '✅ Deliver License', custom_id: `ticket_grant:${order.id}` },
           { type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' },
         ],
       }]
