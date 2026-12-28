@@ -1,5 +1,6 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, getOrderItems, markOrderMessageCancelled } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, markOrderMessageCancelled } from './lib'
+import { licenseConfigured, getCustomer, backendEligible } from '../license/client'
 
 // ---------- Duration helpers ----------
 
@@ -268,16 +269,56 @@ export const runGrantExpiry = async (env: Env) => {
   if (!expired.results.length) return { processed: 0 }
 
   const s = await getDiscordSettings(env)
+  const backendOn = licenseConfigured(env)
+  const customerCache = new Map<string, any>()
+  const customerFor = async (memberId: string) => {
+    if (!backendOn || !memberId) return null
+    if (!customerCache.has(memberId)) {
+      try {
+        const { customer } = await getCustomer(env, memberId)
+        customerCache.set(memberId, customer)
+      } catch {
+        customerCache.set(memberId, undefined) // backend unreachable — fall back to D1 logic
+      }
+    }
+    return customerCache.get(memberId)
+  }
   let processed = 0
 
   for (const grant of expired.results) {
     try {
+      // Backend is the source of truth for purchased subscriptions: if the
+      // customer's backend record still shows an eligible subscription, do
+      // NOT revoke the grant or strip the role — refresh expiry instead.
+      const customer = await customerFor(grant.member_id)
+      if (customer && backendEligible(customer)) {
+        const subs: any[] = customer.subscriptions || []
+        const eligibleSubs = subs.filter((x: any) =>
+          ['active', 'pending'].includes(String(x?.status || '').toLowerCase()) && !customer.frozen && !customer.banned)
+        const latest = eligibleSubs.reduce((a: any, b: any) => {
+          const ea = a?.lifetime ? LIFETIME_EXPIRY : a?.expiresAt ? Math.floor(new Date(a.expiresAt).getTime() / 1000) : 0
+          const eb = b?.lifetime ? LIFETIME_EXPIRY : b?.expiresAt ? Math.floor(new Date(b.expiresAt).getTime() / 1000) : 0
+          return eb > ea ? b : a
+        }, null)
+        const newExpiry = latest?.lifetime ? LIFETIME_EXPIRY
+          : latest?.expiresAt ? Math.floor(new Date(latest.expiresAt).getTime() / 1000) : null
+        if (newExpiry && newExpiry > now) {
+          await env.DB.prepare('UPDATE grants SET expires_at = ? WHERE id = ?').bind(newExpiry, grant.id).run()
+          processed++
+          continue
+        }
+      }
+
       // Don't strip the role while another active grant uses it
       const stillNeeded: any = await env.DB.prepare(
         `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ? AND id != ?`
       ).bind(grant.member_id, grant.role_id, now, grant.id).first()
 
-      if (s.guildId && grant.role_id && !(stillNeeded?.c > 0)) {
+      // Also keep the role if the backend shows ANY eligible subscription
+      // (covers grants mirrored from other orders/products).
+      const backendKeepsRole = !!(customer && backendEligible(customer))
+
+      if (s.guildId && grant.role_id && !(stillNeeded?.c > 0) && !backendKeepsRole) {
         await discordFetch(env, `/guilds/${s.guildId}/members/${grant.member_id}/roles/${grant.role_id}`, { method: 'DELETE' })
       }
       await env.DB.prepare('UPDATE grants SET revoked = 1 WHERE id = ?').bind(grant.id).run()
@@ -290,40 +331,11 @@ export const runGrantExpiry = async (env: Env) => {
   return { processed }
 }
 
-// Accept an order AND auto-grant the plan's role when the toggle is on
-// and the order has a verified member ID. Used by bot buttons + admin panel.
+// Confirm Payment: mark the order paid (+ ticket). License fulfillment and
+// role grants are a SEPARATE step (Confirm License button -> license backend).
+// Kept as a named export for the existing call sites.
 export const acceptOrderWithGrant = async (env: Env, orderId: string, origin?: string, opts?: { skipTicket?: boolean; actor?: { id: string; name?: string } }) => {
-  const result = await updateOrderStatus(env, orderId, 'paid', origin, opts)
-  if (!result.ok || (result as any).already) return result
-
-  const s = await getDiscordSettings(env)
-  if (s.autoGrantRole) {
-    const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
-    if (order?.discord_member_id) {
-      // Grant every plan in the order (multi-item orders have order_items)
-      const items = await getOrderItems(env, orderId)
-      const planIds = items?.length
-        ? [...new Set(items.map((i: any) => i.plan_id))]
-        : [order.plan_id]
-      for (const planId of planIds) {
-        try {
-          const g = await grantAccess(env, {
-            memberId: order.discord_member_id,
-            memberName: order.discord,
-            planId,
-            orderId,
-            actorId: opts?.actor?.id,
-            actorName: opts?.actor?.name,
-          })
-          if (!g.ok) (result as any).grantError = g.error
-        } catch (e) {
-          console.error('Auto-grant on accept failed:', e)
-          ;(result as any).grantError = e instanceof Error ? e.message : String(e)
-        }
-      }
-    }
-  }
-  return result
+  return updateOrderStatus(env, orderId, 'paid', origin, opts)
 }
 
 // ---------- /grants command (admin-only list with revoke) ----------

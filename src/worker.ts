@@ -9,6 +9,7 @@ import { onRequestGet as couponsGet } from '../functions/api/coupons'
 import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
 import { onRequestGet as proofGet, onRequestPost as proofPost } from '../functions/api/proof'
 import { onRequestPost as discordInteractionsPost } from '../functions/api/discord/interactions'
+import { onRequestGetStart as oauthStart, onRequestGetCallback as oauthCallback, onRequestGetWhoami as oauthWhoami } from '../functions/api/discord/oauth'
 import { runGrantExpiry } from '../functions/api/discord/grants'
 import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
 
@@ -69,6 +70,20 @@ export default {
       // /api/check-member — Discord username verification (rate-limited)
       if (path === '/api/check-member') {
         if (method === 'POST') return checkMemberPost({ request, env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/discord/oauth/* — Discord OAuth2 identity verification
+      if (path === '/api/discord/oauth/start') {
+        if (method === 'GET') return oauthStart({ request, env } as any)
+        return methodNotAllowed()
+      }
+      if (path === '/api/discord/oauth/callback') {
+        if (method === 'GET') return oauthCallback({ request, env } as any)
+        return methodNotAllowed()
+      }
+      if (path === '/api/discord/whoami') {
+        if (method === 'GET') return oauthWhoami({ request, env } as any)
         return methodNotAllowed()
       }
 

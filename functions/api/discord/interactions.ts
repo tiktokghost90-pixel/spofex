@@ -1,6 +1,7 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, getOrderItems, orderEmbed } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
+import { fulfillOrder, retryDelivery } from '../license/fulfill'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -235,7 +236,8 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
     return deferred
   }
 
-  // "Give access" inside a support ticket → mark paid + grant role (once)
+  // "Deliver License" inside a support ticket → confirm payment if needed,
+  // then run license fulfillment (same pipeline as the Confirm License button)
   if (customId.startsWith('ticket_grant:')) {
     const orderId = customId.split(':')[1]
     const deferred = json({ type: 5 })
@@ -247,52 +249,109 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         }
         const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
         if (!order) { await safeEditOriginal(env, app, token, '⚠️ Order not found.'); return }
-        if (order.status !== 'pending') {
+
+        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
+
+        // Step 1: payment must be confirmed first
+        if (order.status === 'pending') {
+          const origin = new URL(request.url).origin
+          const result = await updateOrderStatus(env, orderId, 'paid', origin, { skipTicket: true, actor })
+          if (!result.ok) { await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`); return }
+          await markOrderMessageVerified(env, orderId)
+        } else if (order.status !== 'paid') {
           await editOriginal(env, app, token, {
-            content: `ℹ️ Order **${order.short_id || orderId}** is already **${order.status}** — access was already processed.`,
+            content: `ℹ️ Order **${order.short_id || orderId}** is **${order.status}** — cannot deliver a license.`,
             components: [{ type: 1, components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }] }],
           })
           return
         }
 
-        const origin = new URL(request.url).origin
-        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
-        // Mark paid without auto-grant, then grant once explicitly
-        const result = await updateOrderStatus(env, orderId, 'paid', origin, { skipTicket: true, actor })
-        if (!result.ok) { await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`); return }
-        // Reflect Paid on the #orders message too (verified marker + Cancel)
-        await markOrderMessageVerified(env, orderId)
-
-        // Give the role + subscription grant for every plan in the order
-        let grantNote = ''
-        if (order.discord_member_id) {
-          const items = await getOrderItems(env, orderId)
-          const planIds = items?.length
-            ? [...new Set(items.map((i: any) => i.plan_id))]
-            : [order.plan_id]
-          const errors: string[] = []
-          for (const planId of planIds) {
-            const g = await grantAccess(env, {
-              memberId: order.discord_member_id,
-              memberName: order.discord,
-              planId,
-              orderId,
-              actorId: actor.id,
-              actorName: actor.name,
-            })
-            if (!g.ok) errors.push(g.error || 'grant failed')
-          }
-          if (errors.length) grantNote = `\n⚠️ Role grant failed: ${errors.join('; ')}`
-        } else {
-          grantNote = '\n_No verified Discord member on this order — role not assigned._'
+        // Step 2: license fulfillment
+        const fresh: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
+        const f = await fulfillOrder(env, orderId, actor)
+        if (!f.ok && !f.fulfilled) {
+          await editOriginal(env, app, token, {
+            content: `⚠️ **Payment confirmed** for **${fresh?.short_id || orderId}**, but license fulfillment failed:\n\`\`\`\n${(f.errors || [f.error]).join('\n')}\n\`\`\`\nUse **Confirm License** on the order message to retry.`,
+            components: [{ type: 1, components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }] }],
+          })
+          return
         }
 
+        await markOrderMessageLicense(env, orderId, f.licenseStatus || 'failed')
+        const summary = f.licenseStatus === 'fulfilled'
+          ? `✅ **License delivered** — order **${fresh?.short_id || orderId}**. Key sent to the customer via DM${f.failed ? ` (${f.failed} item(s) still pending)` : ''}.`
+          : `⚠️ **Partially delivered** — order **${fresh?.short_id || orderId}**: ${f.fulfilled} item(s) done, ${f.failed} failed.\n\`\`\`\n${(f.errors || []).join('\n')}\n\`\`\``
         await editOriginal(env, app, token, {
-          content: `✅ **Access granted** — order **${order.short_id || orderId}** marked **Paid**.${grantNote}`,
+          content: summary,
           components: [{ type: 1, components: [{ type: 2, style: 4, label: '🔒 Close ticket', custom_id: 'ticket_close' }] }],
         })
       } catch (e) {
         console.error('ticket_grant failed:', e)
+        await safeFollowup(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // "Confirm License" on a paid order → license backend fulfillment
+  if (customId.startsWith('order_license:')) {
+    const orderId = customId.split(':')[1]
+    const deferred = json({ type: 5 })
+    const work = async () => {
+      try {
+        if (!guildId || !userId || !(await isAdmin(env, guildId, userId))) {
+          await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const order: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
+        if (!order) { await safeEditOriginal(env, app, token, '⚠️ Order not found.'); return }
+        if (order.status !== 'paid') {
+          await safeEditOriginal(env, app, token, `ℹ️ Order is **${order.status}** — confirm payment first.`)
+          return
+        }
+        if (!order.discord_verified_at || !order.discord_member_id) {
+          await safeEditOriginal(env, app, token, '⚠️ Customer has not verified their Discord account (OAuth). They must click "Verify with Discord" before a license can be issued.')
+          return
+        }
+
+        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
+        const f = await fulfillOrder(env, orderId, actor)
+        await markOrderMessageLicense(env, orderId, f.licenseStatus || 'failed')
+
+        if (f.ok) {
+          await safeEditOriginal(env, app, token, `✅ **License delivered** for order **${order.short_id || orderId}** — key sent to the customer via Discord DM.`)
+        } else {
+          await safeEditOriginal(env, app, token,
+            `⚠️ Fulfillment ${f.licenseStatus === 'partial' ? 'partially completed' : 'failed'} for **${order.short_id || orderId}**:\n\`\`\`\n${(f.errors || [f.error]).filter(Boolean).join('\n')}\n\`\`\`\nThe button stays available — safe to retry.`)
+        }
+      } catch (e) {
+        console.error('order_license failed:', e)
+        await safeFollowup(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
+  // "Resend key DM" — retry delivery for an already-fulfilled order
+  if (customId.startsWith('order_redeliver:')) {
+    const orderId = customId.split(':')[1]
+    const deferred = json({ type: 5 })
+    const work = async () => {
+      try {
+        if (!guildId || !userId || !(await isAdmin(env, guildId, userId))) {
+          await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const r = await retryDelivery(env, orderId)
+        if (r.ok) {
+          await safeEditOriginal(env, app, token, `📨 License DM re-sent to the customer.`)
+        } else {
+          await safeEditOriginal(env, app, token, `⚠️ DM delivery failed: ${r.error || 'unknown error'} — customer can still view the key on their order page.`)
+        }
+      } catch (e) {
+        console.error('order_redeliver failed:', e)
         await safeFollowup(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
       }
     }
@@ -450,13 +509,7 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         const who = actor.name ? ` — confirmed by ${actor.name}` : ''
         const embedStatus = status === 'paid' ? `✅ Paid${who}` : `❌ Cancelled${who}`
         const components = status === 'paid'
-          ? [{
-              type: 1,
-              components: [
-                { type: 2, style: 3, label: '✅ Payment Confirmed', custom_id: 'noop', disabled: true },
-                { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
-              ],
-            }]
+          ? licensePendingButtons(orderId)
           : [{
               type: 1,
               components: [{ type: 2, style: 4, label: '❌ Cancelled', custom_id: 'noop', disabled: true }],

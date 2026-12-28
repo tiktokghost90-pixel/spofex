@@ -735,6 +735,20 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
   const [couponValid, setCouponValid] = useState<boolean | null>(null)
   const [buyNowItems, setBuyNowItems] = useState<CartItem[]>([])
   const [placedItems, setPlacedItems] = useState<CartItem[]>([])
+  const [oauthUser, setOauthUser] = useState<{ id: string; username: string } | null>(null)
+
+  // Check existing Discord OAuth session on mount
+  useEffect(() => {
+    fetch('/api/discord/whoami')
+      .then(r => r.json() as Promise<{ verified?: boolean; id?: string; username?: string }>)
+      .then(d => {
+        if (d?.verified && d.id) {
+          setOauthUser({ id: d.id, username: d.username || d.id })
+          setDiscord(prev => prev || d.username || '')
+        }
+      })
+      .catch(() => {})
+  }, [])
 
   // Check for buy now item on mount
   useEffect(() => {
@@ -782,6 +796,13 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           )}
           {orderToken && (
             <a href={`#order/${orderToken}`} className="btn inline-block mb-4">Track Your Order</a>
+          )}
+          {orderToken && !oauthUser && (
+            <p className="mb-4">
+              <a href={`/api/discord/oauth/start?order_token=${encodeURIComponent(orderToken)}`} className="text-sm underline">
+                Verify your Discord account to receive your license
+              </a>
+            </p>
           )}
           <br />
           <a href="#" className="btn btn-outline">Return to Store</a>
@@ -997,6 +1018,21 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
           </div>
 
           <form onSubmit={handleSubmit} className="panel p-6 space-y-5">
+            {/* Discord identity verification — required before license fulfillment */}
+            <div className="panel p-4">
+              {oauthUser ? (
+                <p className="text-green-400 text-sm font-semibold">✓ Discord verified — {oauthUser.username}</p>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-sm font-medium">Verify your Discord account</p>
+                  <p className="muted text-xs">Required to receive your license key. We only read your basic profile.</p>
+                  <a href="/api/discord/oauth/start" className="btn btn-secondary inline-block text-sm">
+                    Verify with Discord
+                  </a>
+                </div>
+              )}
+            </div>
+
             {memberRequired && (
               <div className="space-y-3">
                 <div>

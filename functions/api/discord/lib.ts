@@ -82,16 +82,6 @@ export const getOrderItems = async (env: Env, orderId: string) => {
   }
 }
 
-// Fallback single "item" view for legacy orders without order_items rows.
-const orderAsItems = (order: any) => [{
-  product_id: order.product_id,
-  product_name: order.product_name || order.product || 'N/A',
-  plan_id: order.plan_id,
-  plan_label: order.plan_label || order.plan || 'N/A',
-  quantity: order.quantity || 1,
-  price_cents: order.amount_cents || 0,
-}]
-
 export const orderEmbed = (order: any, opts?: { status?: string; proofUrl?: string; items?: any[] }) => {
   const items = opts?.items?.length ? opts.items : null
   const fields: any[] = []
@@ -203,18 +193,41 @@ export const markOrderMessagePaid = async (env: Env, orderId: string) => {
   await patchOrderMessage(env, orderId, '✅ Paid', [])
 }
 
-// After Accept: keep a disabled "Verified" marker + a Cancel button, and
-// record who verified the order.
+// Buttons shown on a paid order whose license is not yet fulfilled.
+export const licensePendingButtons = (orderId: string) => [{
+  type: 1,
+  components: [
+    { type: 2, style: 3, label: '✅ Payment Confirmed', custom_id: 'noop', disabled: true },
+    { type: 2, style: 3, label: '🔑 Confirm License', custom_id: `order_license:${orderId}` },
+    { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
+  ],
+}]
+
+// After Accept (Confirm Payment): paid state + Confirm License button.
+// License issuance is a separate step — never happens here.
 export const markOrderMessageVerified = async (env: Env, orderId: string) => {
   const order: any = await env.DB.prepare('SELECT verified_by_name FROM orders WHERE id = ?').bind(orderId).first()
   const who = order?.verified_by_name ? ` — confirmed by ${order.verified_by_name}` : ''
-  await patchOrderMessage(env, orderId, `✅ Paid${who}`, [{
-    type: 1,
-    components: [
-      { type: 2, style: 3, label: '✅ Payment Confirmed', custom_id: 'noop', disabled: true },
-      { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
-    ],
-  }])
+  await patchOrderMessage(env, orderId, `✅ Paid${who}`, licensePendingButtons(orderId))
+}
+
+// After Confirm License: reflect fulfillment state on the order message.
+export const markOrderMessageLicense = async (env: Env, orderId: string, licenseStatus: string) => {
+  const order: any = await env.DB.prepare('SELECT verified_by_name FROM orders WHERE id = ?').bind(orderId).first()
+  const who = order?.verified_by_name ? ` — confirmed by ${order.verified_by_name}` : ''
+  if (licenseStatus === 'fulfilled') {
+    await patchOrderMessage(env, orderId, `✅ Paid — License Delivered${who}`, [{
+      type: 1,
+      components: [
+        { type: 2, style: 3, label: '🔑 License Delivered', custom_id: 'noop', disabled: true },
+        { type: 2, style: 1, label: '📨 Resend key DM', custom_id: `order_redeliver:${orderId}` },
+        { type: 2, style: 4, label: 'Cancel', custom_id: `order_cancel:${orderId}` },
+      ],
+    }])
+  } else {
+    // partial/failed/processing — keep Confirm License available for retry
+    await patchOrderMessage(env, orderId, `✅ Paid — License ${licenseStatus === 'partial' ? 'partially delivered' : 'pending'}${who}`, licensePendingButtons(orderId))
+  }
 }
 
 // After Cancel: show cancelled state, drop the Cancel button.
@@ -228,44 +241,6 @@ export const markOrderMessageCancelled = async (env: Env, orderId: string, actor
 
 // ---------- Order status transitions ----------
 
-// Reserve codes so stock can't be oversold — one set per order item
-// (quantity codes for each plan). Missing codes are auto-provisioned so an
-// accepted order never fails on stock. Codes are never exposed; delivery is manual.
-const assignCodesForOrder = async (env: Env, orderId: string, order: any) => {
-  const items = await getOrderItems(env, orderId)
-  const list = items?.length ? items : orderAsItems(order)
-  for (const item of list) {
-    const qty = Math.max(1, Math.floor(Number(item.quantity) || 1))
-    const avail = await env.DB.prepare(
-      `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' LIMIT ?`
-    ).bind(item.plan_id, qty).all<any>()
-
-    // Auto-provision whatever is missing — stock is unlimited
-    const missing = qty - avail.results.length
-    if (missing > 0) {
-      const ins = env.DB.prepare(
-        `INSERT INTO codes (product_id, plan_id, code, status) VALUES (?, ?, ?, 'available')`
-      )
-      const batch = []
-      for (let i = 0; i < missing; i++) {
-        batch.push(ins.bind(item.product_id, item.plan_id, `AUTO-${item.plan_id}-${Date.now()}-${i}-${crypto.randomUUID().slice(0, 8)}`))
-      }
-      await env.DB.batch(batch)
-      const more = await env.DB.prepare(
-        `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' ORDER BY id DESC LIMIT ?`
-      ).bind(item.plan_id, missing).all<any>()
-      avail.results.push(...more.results)
-    }
-
-    for (const c of avail.results.slice(0, qty)) {
-      await env.DB.prepare(
-        `UPDATE codes SET status = 'sold', order_id = ?, sold_at = unixepoch() WHERE id = ? AND status = 'available'`
-      ).bind(orderId, c.id).run()
-    }
-  }
-  return { ok: true as const }
-}
-
 // Shared accept/reject logic used by buttons AND the admin panel.
 // Only acts once: orders already paid/cancelled are left untouched.
 export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid' | 'cancelled' | 'refunded', origin?: string, opts?: { skipTicket?: boolean; actor?: { id: string; name?: string } }) => {
@@ -274,12 +249,10 @@ export const updateOrderStatus = async (env: Env, orderId: string, status: 'paid
   if (order.status !== 'pending') return { ok: true, already: true, status: order.status }
 
   if (status === 'paid') {
-    await assignCodesForOrder(env, orderId, order)
-  }
-
-  if (status === 'paid') {
+    // Payment confirmation never issues licenses or grants roles —
+    // fulfillment is a separate Confirm License step.
     await env.DB.prepare(
-      `UPDATE orders SET status = 'paid', payment_status = 'paid', updated_at = unixepoch(), verified_by = ?, verified_by_name = ? WHERE id = ? AND status = 'pending'`
+      `UPDATE orders SET status = 'paid', payment_status = 'paid', license_status = 'pending', updated_at = unixepoch(), verified_by = ?, verified_by_name = ? WHERE id = ? AND status = 'pending'`
     ).bind(opts?.actor?.id || null, opts?.actor?.name || null, orderId).run()
   } else {
     await env.DB.prepare(

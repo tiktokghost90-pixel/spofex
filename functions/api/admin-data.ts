@@ -1,6 +1,7 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessageVerified } from './discord/lib'
+import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense } from './discord/lib'
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled } from './discord/grants'
+import { fulfillOrder, retryDelivery } from './license/fulfill'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -215,6 +216,8 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           method: o.payment_method,
           txid: o.tx_id,
           status: o.status,
+          license_status: o.license_status || 'none',
+          discord_verified: !!o.discord_verified_at,
           verified_by: o.verified_by_name || null,
           cancelled_by: o.cancelled_by_name || null,
           coupon: o.coupon_code,
@@ -247,6 +250,22 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         await env.DB.prepare('UPDATE orders SET ticket_channel_id = ? WHERE id = ?').bind(channelId, id).run()
         const cfg = await getDiscordSettings(env)
         return json({ success: true, channel_id: channelId, guild_id: cfg.guildId })
+      }
+
+      // Trigger license fulfillment for a paid order (same pipeline as the
+      // Discord Confirm License button)
+      if (body.fulfill_license) {
+        if (!id) return json({ error: 'id required' }, 400)
+        const f = await fulfillOrder(env, id)
+        await markOrderMessageLicense(env, id, f.licenseStatus || 'failed')
+        return json({ success: f.ok, license_status: f.licenseStatus, fulfilled: f.fulfilled, failed: f.failed, errors: f.errors || (f.error ? [f.error] : []) })
+      }
+
+      // Retry Discord DM delivery for a fulfilled order
+      if (body.resend_dm) {
+        if (!id) return json({ error: 'id required' }, 400)
+        const r = await retryDelivery(env, id)
+        return json({ success: r.ok, error: r.error })
       }
 
       if (!id || !['pending', 'paid', 'cancelled', 'refunded'].includes(status)) {

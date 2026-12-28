@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminOpenTicket, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
 } from './data/store'
@@ -281,6 +281,27 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       await adminOrderStatus(id, status)
       setMsg(`Order marked as ${status}`)
       await loadAll()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const fulfillLicense = async (id: string) => {
+    try {
+      const res = await adminFulfillLicense(id)
+      setMsg(res.success
+        ? `License fulfilled (${res.license_status})`
+        : `Fulfillment failed: ${(res.errors || []).join('; ') || 'unknown error'}`)
+      await loadAll()
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const resendDM = async (id: string) => {
+    try {
+      const res = await adminResendDM(id)
+      setMsg(res.success ? 'License DM re-sent' : `DM failed: ${res.error || 'unknown'}`)
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
     }
@@ -682,7 +703,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       </div>
                       <div>
                         <p className="muted text-xs mb-1">Status</p>
-                        <p className="font-semibold">{order.status}</p>
+                        <p className="font-semibold">{order.status}{order.license_status && order.license_status !== 'none' ? ` · license: ${order.license_status}` : ''}</p>
+                        {order.discord_verified && <p className="muted text-xs">✓ Discord verified</p>}
                         {order.verified_by && <p className="muted text-xs">✓ by {order.verified_by}</p>}
                         {order.cancelled_by && <p className="muted text-xs">✗ by {order.cancelled_by}</p>}
                         <div className="flex gap-2 mt-1 flex-wrap">
@@ -692,6 +714,12 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                               <button className="text-xs text-green-400 hover:underline" onClick={() => setOrderStatus(order.id, 'paid')}>Mark paid</button>
                               <button className="text-xs text-red-400 hover:underline" onClick={() => setOrderStatus(order.id, 'cancelled')}>Cancel</button>
                             </>
+                          )}
+                          {order.status === 'paid' && order.license_status !== 'fulfilled' && (
+                            <button className="text-xs text-purple-400 hover:underline" onClick={() => fulfillLicense(order.id)}>Confirm license</button>
+                          )}
+                          {order.status === 'paid' && (order.license_status === 'fulfilled' || order.license_status === 'partial') && (
+                            <button className="text-xs text-cyan-400 hover:underline" onClick={() => resendDM(order.id)}>Resend DM</button>
                           )}
                         </div>
                       </div>

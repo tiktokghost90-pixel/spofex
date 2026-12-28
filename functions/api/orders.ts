@@ -1,6 +1,7 @@
 import type { Env } from '../../types/env'
 import { checkRateLimit, getClientIP } from './utils/rate-limit'
 import { getDiscordSettings, findMemberByUsername, postOrderToDiscord } from './discord/lib'
+import { readSession } from './discord/oauth'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'Content-Type': 'application/json' } })
@@ -64,9 +65,11 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       return json({ error: 'Missing required fields' }, 400)
     }
 
-    // Discord server membership check (when enabled)
+    // Discord server membership check (when enabled) — UX gate only.
+    // Identity itself comes exclusively from the OAuth session cookie;
+    // a guild-member lookup by username is never proof of identity.
     const discordCfg = await getDiscordSettings(env)
-    let discordMemberId: string | null = null
+    const session = await readSession(env, request.headers.get('cookie'))
     if (discordCfg.requireMember && payment_method !== 'other') {
       if (!discordCfg.guildId) {
         return json({ error: 'Server membership check is not configured' }, 500)
@@ -76,11 +79,13 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         return json({ error: 'Too many requests' }, 429)
       }
       try {
-        const member = await findMemberByUsername(env, discordCfg.guildId, discord)
+        // Verified OAuth identity wins; otherwise fall back to the typed
+        // username for the membership gate only (never stored as identity).
+        const lookupName = session?.uname || discord
+        const member = await findMemberByUsername(env, discordCfg.guildId, lookupName)
         if (!member?.user?.id) {
           return json({ error: 'not_in_server' }, 403)
         }
-        discordMemberId = member.user.id
       } catch (e) {
         console.error('Member lookup failed:', e)
         return json({ error: 'Could not verify server membership, try again' }, 502)
@@ -118,14 +123,21 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
     // One order row (first item fills the legacy single-item columns for
     // backward compatibility) + one order_items row per cart line.
+    // Verified Discord identity comes only from the OAuth session cookie.
+    // The typed username is stored as display info only.
+    const discordMemberId: string | null = session?.id || null
+    const discordVerifiedAt: number | null = session ? Math.floor(Date.now() / 1000) : null
+    const discordDisplay = session?.uname || discord
+
     await env.DB.prepare(
-      `INSERT INTO orders (id, email, discord, discord_member_id, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token, proof_image_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      `INSERT INTO orders (id, email, discord, discord_member_id, discord_verified_at, product_id, plan_id, quantity, amount_cents, payment_method, tx_id, coupon_code, discount_amount, status, order_token, proof_image_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
     ).bind(
       orderId,
       email || null,
-      discord,
+      discordDisplay,
       discordMemberId,
+      discordVerifiedAt,
       first.product_id,
       first.plan_id,
       totalQuantity,

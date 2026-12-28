@@ -1,0 +1,141 @@
+import type { Env } from '../../types/env'
+
+// License Backend client — implements WEBSITE_INTEGRATION_CONTRACT exactly.
+// All secrets stay server-side; nothing here is reachable from the browser.
+
+const API = '/api/v1'
+
+export const licenseConfig = (env: Env) => {
+  const e = env as any
+  return {
+    apiBase: String(e.API_BASE || '').trim().replace(/\/+$/, ''),
+    webhookSecret: String(e.WEBHOOK_SECRET || '').trim(),
+    botApiKey: String(e.BOT_API_KEY || '').trim(),
+  }
+}
+
+export const licenseConfigured = (env: Env) => {
+  const c = licenseConfig(env)
+  return !!(c.apiBase && c.webhookSecret && c.botApiKey)
+}
+
+// ---------- HMAC-signed webhook POST (purchase / refund) ----------
+// Signs "${timestampMs}.${rawBody}" — the exact bytes sent are the bytes signed.
+export const signedWebhookPost = async (env: Env, path: string, payload: any) => {
+  const { apiBase, webhookSecret } = licenseConfig(env)
+  if (!apiBase || !webhookSecret) throw new Error('License backend not configured (API_BASE/WEBHOOK_SECRET)')
+
+  const body = JSON.stringify(payload)
+  const ts = String(Date.now())
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(webhookSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  )
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${ts}.${body}`))
+  const signature = [...new Uint8Array(sigBuf)].map(b => b.toString(16).padStart(2, '0')).join('')
+
+  const res = await fetch(`${apiBase}${API}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Timestamp': ts,
+      'X-Signature': signature,
+    },
+    body,
+    signal: AbortSignal.timeout(20000),
+  })
+  const text = await res.text().catch(() => '')
+  let json: any = null
+  try { json = JSON.parse(text) } catch { /* non-JSON error body */ }
+  return { status: res.status, ok: res.ok, json, raw: text.slice(0, 500) }
+}
+
+// ---------- Bot API (X-Api-Key) ----------
+const botFetch = async (env: Env, path: string, init?: RequestInit) => {
+  const { apiBase, botApiKey } = licenseConfig(env)
+  if (!apiBase || !botApiKey) throw new Error('License backend not configured (API_BASE/BOT_API_KEY)')
+  const res = await fetch(`${apiBase}${API}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Api-Key': botApiKey,
+      ...(init?.headers || {}),
+    },
+    signal: AbortSignal.timeout(20000),
+  })
+  const text = await res.text().catch(() => '')
+  let json: any = null
+  try { json = JSON.parse(text) } catch { /* ignore */ }
+  return { status: res.status, ok: res.ok, json, raw: text.slice(0, 500) }
+}
+
+// ---------- Subscription type catalog (cached ~60s per isolate) ----------
+let typesCache: { at: number; types: any[] } | null = null
+
+export const getSubscriptionTypes = async (env: Env): Promise<any[]> => {
+  if (typesCache && Date.now() - typesCache.at < 60_000) return typesCache.types
+  const res = await botFetch(env, '/bot/types')
+  if (!res.ok) throw new Error(`GET /bot/types failed: HTTP ${res.status}`)
+  const types = Array.isArray(res.json?.types) ? res.json.types : []
+  typesCache = { at: Date.now(), types }
+  return types
+}
+
+// eligible = not frozen/banned AND >=1 subscription with effective status
+// active or pending. Backend is the source of truth.
+export const backendEligible = (customer: any): boolean => {
+  if (!customer) return false
+  if (customer.frozen || customer.banned) return false
+  const subs = Array.isArray(customer.subscriptions) ? customer.subscriptions : []
+  return subs.some((s: any) => ['active', 'pending'].includes(String(s?.status || '').toLowerCase()))
+}
+
+export const getCustomer = async (env: Env, discordId: string) => {
+  const res = await botFetch(env, `/bot/customers/${encodeURIComponent(discordId)}`)
+  if (res.status === 404) return { ok: true, status: 404, customer: null }
+  if (!res.ok) throw new Error(`GET /bot/customers failed: HTTP ${res.status}`)
+  return { ok: true, status: 200, customer: res.json }
+}
+
+export const ensureKey = async (env: Env, discordId: string) => {
+  const res = await botFetch(env, `/bot/customers/${encodeURIComponent(discordId)}/ensure-key`, { method: 'POST', body: '{}' })
+  if (!res.ok) throw new Error(`ensure-key failed: HTTP ${res.status} ${res.raw}`)
+  return res.json as any
+}
+
+export const revealKey = async (env: Env, keyOrId: string) => {
+  const res = await botFetch(env, `/bot/keys/${encodeURIComponent(keyOrId)}/reveal`, { method: 'POST', body: '{}' })
+  return { status: res.status, ok: res.ok, json: res.json, raw: res.raw }
+}
+
+// ---------- License key encryption at rest (AES-GCM, server-side only) ----------
+const b64 = (buf: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(buf as ArrayBuffer)))
+const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0))
+
+const kek = async (env: Env) => {
+  const secret = String((env as any).LICENSE_KEY_KEK || '').trim()
+  if (!secret) throw new Error('LICENSE_KEY_KEK not configured')
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret))
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+}
+
+export const encryptKey = async (env: Env, plaintext: string): Promise<string> => {
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await kek(env), new TextEncoder().encode(plaintext))
+  return `v1.${b64(iv)}.${b64(ct)}`
+}
+
+export const decryptKey = async (env: Env, stored: string): Promise<string | null> => {
+  try {
+    const [, ivB64, ctB64] = stored.split('.')
+    if (!ivB64 || !ctB64) return null
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(ivB64) }, await kek(env), unb64(ctB64))
+    return new TextDecoder().decode(pt)
+  } catch {
+    return null
+  }
+}

@@ -150,6 +150,10 @@ export const adminOrderStatus = (id: string, status: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, status }) })
 export const adminOpenTicket = (id: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, open_ticket: true }) })
+export const adminFulfillLicense = (id: string) =>
+  adminApi('orders', { method: 'POST', body: JSON.stringify({ id, fulfill_license: true }) })
+export const adminResendDM = (id: string) =>
+  adminApi('orders', { method: 'POST', body: JSON.stringify({ id, resend_dm: true }) })
 export const adminSettings = () => adminApi('settings')
 export const adminSaveSettings = (settings: any) =>
   adminApi('settings', { method: 'POST', body: JSON.stringify({ settings }) })
