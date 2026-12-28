@@ -55,6 +55,13 @@ const matchType = (types: any[], backendProduct: string, planLabel: string) => {
 const buildSubscriptionSpec = async (env: Env, item: any): Promise<any> => {
   const productName = String(item.product_name || '')
   const planLabel = String(item.plan_label || '')
+
+  // "One time use" plans are excluded from license fulfillment entirely —
+  // never mapped, never sent to the backend.
+  if (/one.?time|single.?use|\bonce\b/i.test(planLabel)) {
+    return { ok: false, permanent: true, error: `Plan "${planLabel}" is excluded from license fulfillment` }
+  }
+
   const map = await getProductMap(env)
   const backendProduct = map[productName.toLowerCase()] || map[norm(productName)]
 
@@ -79,9 +86,6 @@ const buildSubscriptionSpec = async (env: Env, item: any): Promise<any> => {
   const plan: any = await env.DB.prepare('SELECT * FROM plans WHERE id = ?').bind(item.plan_id).first()
   const dur: any = plan ? resolvePlanDuration({ ...plan, label: planLabel }) : { kind: 'invalid' }
 
-  if (/one.?time|single.?use|once/i.test(planLabel)) {
-    return { ok: true, spec: { custom: { typeName: planLabel.slice(0, 80), lifetime: true } }, via: 'custom:lifetime(one-time)', product: backendProduct }
-  }
   if (dur.kind === 'lifetime' || /lifetime|permanent|perm\b|forever/i.test(planLabel)) {
     return { ok: true, spec: { custom: { typeName: planLabel.slice(0, 80) || 'Lifetime', lifetime: true } }, via: 'custom:lifetime', product: backendProduct }
   }
@@ -250,12 +254,15 @@ export const fulfillOrder = async (env: Env, orderId: string, actor?: { id?: str
     results.push(await fulfillItem(env, order, item))
   }
 
-  // Order-level status from item results
+  // Order-level status from item results. 'processing' wins over 'fulfilled'
+  // when another worker is still mid-flight on some items.
   const failed = results.filter(r => !r.ok)
   const fulfilledCount = results.filter(r => r.ok).length
-  const licenseStatus = failed.length === 0 ? 'fulfilled'
+  const anyProcessing = results.some(r => r.status === 'processing')
+  const licenseStatus = anyProcessing ? 'processing'
+    : failed.length === 0 ? 'fulfilled'
     : fulfilledCount > 0 ? 'partial'
-    : results.every(r => r?.unsupported) ? 'unsupported' : 'failed'
+    : failed.every(r => r?.permanent) ? 'unsupported' : 'failed'
 
   await env.DB.prepare(
     `UPDATE orders SET license_status = ?, license_fulfilled_at = CASE WHEN ? = 'fulfilled' THEN unixepoch() ELSE license_fulfilled_at END, updated_at = unixepoch() WHERE id = ?`
@@ -302,7 +309,8 @@ const fulfillItem = async (env: Env, order: any, item: any) => {
   const changes = (claim as any)?.meta?.changes ?? 0
   if (!changes) {
     const cur: any = await env.DB.prepare('SELECT fulfillment_status FROM order_items WHERE id = ?').bind(rowId).first()
-    if (cur?.fulfillment_status === 'fulfilled') return { ok: true, already: true, item: rowId }
+    if (cur?.fulfillment_status === 'fulfilled') return { ok: true, already: true, status: 'fulfilled', item: rowId }
+    if (cur?.fulfillment_status === 'processing') return { ok: true, already: true, status: 'processing', item: rowId }
     return { ok: false, retryable: true, error: `Item is ${cur?.fulfillment_status}`, item: rowId }
   }
 
@@ -351,6 +359,7 @@ const fulfillItem = async (env: Env, order: any, item: any) => {
 
   const enc = await encryptKey(env, plaintext)
   await setRow('fulfilled', {
+    external_id: baseExternalId,
     license_key: enc,
     key_id: keyId,
     backend_subscription_id: subId,
