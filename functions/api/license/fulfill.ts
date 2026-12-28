@@ -2,30 +2,16 @@ import type { Env } from '../../../types/env'
 import {
   licenseConfigured, getSubscriptionTypes, signedWebhookPost,
   getCustomer, ensureKey, revealKey, encryptKey, decryptKey, backendEligible,
+  backendProductForName,
 } from './client'
 import { discordFetch, getDiscordSettings, getOrderItems } from '../discord/lib'
 import { resolvePlanDuration, LIFETIME_EXPIRY } from '../discord/grants'
 
 // ---------- Product mapping ----------
-// Website product name (lowercased) -> backend product enum.
-// Admin-overridable via settings key `license_product_map` (JSON object).
-// Anything absent is UNMAPPED and fulfillment for that item is blocked.
-const DEFAULT_PRODUCT_MAP: Record<string, 'executor' | 'spoofer'> = {
-  'robrun cheat external': 'executor',
-  'spoofer (temp)': 'spoofer',
-  'spoofer (perm)': 'spoofer',
-}
+// Website product name -> backend product enum lives in client.ts
+// (backendProductForName) so fulfillment and revocation share it.
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '')
-
-const getProductMap = async (env: Env): Promise<Record<string, string>> => {
-  const map: Record<string, string> = { ...DEFAULT_PRODUCT_MAP }
-  try {
-    const row: any = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'license_product_map'`).first()
-    if (row?.value) Object.assign(map, JSON.parse(row.value))
-  } catch { /* bad JSON — defaults still apply */ }
-  return map
-}
 
 // ---------- Type matching ----------
 // Match a website plan to an active backend subscription type by product +
@@ -62,10 +48,9 @@ const buildSubscriptionSpec = async (env: Env, item: any): Promise<any> => {
     return { ok: false, permanent: true, error: `Plan "${planLabel}" is excluded from license fulfillment` }
   }
 
-  const map = await getProductMap(env)
-  const backendProduct = map[productName.toLowerCase()] || map[norm(productName)]
+  const backendProduct = await backendProductForName(env, productName)
 
-  if (!backendProduct || !['executor', 'spoofer'].includes(backendProduct)) {
+  if (!backendProduct) {
     return { ok: false, permanent: true, error: `No backend product mapping for "${productName}" — add it to license_product_map setting` }
   }
 

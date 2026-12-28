@@ -19,6 +19,35 @@ export const licenseConfigured = (env: Env) => {
   return !!(c.apiBase && c.webhookSecret && c.botApiKey)
 }
 
+// ---------- Website product -> backend product mapping ----------
+// Backend accepts only "executor" | "spoofer". Admin-overridable via the
+// settings key `license_product_map` (JSON object). Anything absent is
+// UNMAPPED — callers must block, never guess.
+const DEFAULT_PRODUCT_MAP: Record<string, 'executor' | 'spoofer'> = {
+  'robrun cheat external': 'executor',
+  'spoofer (temp)': 'spoofer',
+  'spoofer (perm)': 'spoofer',
+}
+
+const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '')
+
+const getProductMap = async (env: Env): Promise<Record<string, string>> => {
+  const map: Record<string, string> = { ...DEFAULT_PRODUCT_MAP }
+  try {
+    const row: any = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'license_product_map'`).first()
+    if (row?.value) Object.assign(map, JSON.parse(row.value))
+  } catch { /* bad JSON — defaults still apply */ }
+  return map
+}
+
+// Resolve a website product name to the backend product enum, or null.
+export const backendProductForName = async (env: Env, productName: string): Promise<string | null> => {
+  const map = await getProductMap(env)
+  const name = String(productName || '')
+  const hit = map[name.toLowerCase()] || map[normName(name)]
+  return hit && ['executor', 'spoofer'].includes(hit) ? hit : null
+}
+
 // ---------- HMAC-signed webhook POST (purchase / refund) ----------
 // Signs "${timestampMs}.${rawBody}" — the exact bytes sent are the bytes signed.
 export const signedWebhookPost = async (env: Env, path: string, payload: any) => {

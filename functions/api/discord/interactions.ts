@@ -423,7 +423,10 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
           await safeEditOriginal(env, app, token, `ℹ️ Order was already **${result.status}** — nothing changed.`)
           return
         }
-        await safeEditOriginal(env, app, token, '✅ Order cancelled — access from this order removed. The Discord role stays if another active order still needs it.')
+        const revokeNote = result.revokeStatus && result.revokeStatus !== 'none' && result.revokeStatus !== 'succeeded'
+          ? `\n⚠️ Backend revocation: **${result.revokeStatus}**${result.revokeError ? ` — ${result.revokeError}` : ''} — retry from the admin panel.`
+          : ''
+        await safeEditOriginal(env, app, token, `✅ Order cancelled — access from this order removed. The Discord role stays if another active order still needs it.${revokeNote}`)
       } catch (e) {
         console.error('order_cancel_confirm failed:', e)
         await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to cancel'}`)

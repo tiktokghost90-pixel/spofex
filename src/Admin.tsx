@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
 } from './data/store'
@@ -302,6 +302,18 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
     try {
       const res = await adminResendDM(id)
       setMsg(res.success ? 'License DM re-sent' : `DM failed: ${res.error || 'unknown'}`)
+    } catch (e: any) {
+      setMsg('Failed: ' + e.message)
+    }
+  }
+
+  const retryRevoke = async (id: string) => {
+    try {
+      const res = await adminRetryRevoke(id)
+      setMsg(res.success
+        ? `Revocation ${res.revoke_status || 'processed'}`
+        : `Revoke failed: ${res.error || 'unknown'}`)
+      await loadAll()
     } catch (e: any) {
       setMsg('Failed: ' + e.message)
     }
@@ -704,6 +716,11 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                       <div>
                         <p className="muted text-xs mb-1">Status</p>
                         <p className="font-semibold">{order.status}{order.license_status && order.license_status !== 'none' ? ` · license: ${order.license_status}` : ''}</p>
+                        {order.status === 'cancelled' && order.revoke_status && order.revoke_status !== 'none' && (
+                          <p className={`text-xs ${order.revoke_status === 'succeeded' ? 'text-green-400' : 'text-amber-400'}`}>
+                            revoke: {order.revoke_status}{order.revoke_error ? ` — ${order.revoke_error}` : ''}
+                          </p>
+                        )}
                         {order.discord_verified && <p className="muted text-xs">✓ Discord verified</p>}
                         {order.verified_by && <p className="muted text-xs">✓ by {order.verified_by}</p>}
                         {order.cancelled_by && <p className="muted text-xs">✗ by {order.cancelled_by}</p>}
@@ -720,6 +737,9 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                           )}
                           {order.status === 'paid' && (order.license_status === 'fulfilled' || order.license_status === 'partial') && (
                             <button className="text-xs text-cyan-400 hover:underline" onClick={() => resendDM(order.id)}>Resend DM</button>
+                          )}
+                          {(order.status === 'cancelled' || order.status === 'refunded') && ['failed', 'pending', 'manual_review'].includes(order.revoke_status) && (
+                            <button className="text-xs text-amber-400 hover:underline" onClick={() => retryRevoke(order.id)}>Retry revoke</button>
                           )}
                         </div>
                       </div>

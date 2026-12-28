@@ -2,6 +2,7 @@ import type { Env } from '../../types/env'
 import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense } from './discord/lib'
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
+import { retryBackendRevoke } from './license/revoke'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -217,6 +218,8 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           txid: o.tx_id,
           status: o.status,
           license_status: o.license_status || 'none',
+          revoke_status: o.revoke_status || 'none',
+          revoke_error: o.revoke_error || null,
           discord_verified: !!o.discord_verified_at,
           verified_by: o.verified_by_name || null,
           cancelled_by: o.cancelled_by_name || null,
@@ -266,6 +269,15 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         if (!id) return json({ error: 'id required' }, 400)
         const r = await retryDelivery(env, id)
         return json({ success: r.ok, error: r.error })
+      }
+
+      // Retry backend subscription revocation for a cancelled order.
+      // Re-checks shared purchases and uses the persisted externalIds;
+      // idempotent and claim-guarded against concurrent retries.
+      if (body.retry_revoke) {
+        if (!id) return json({ error: 'id required' }, 400)
+        const r = await retryBackendRevoke(env, id)
+        return json({ success: r.ok, revoke_status: r.revokeStatus, error: r.revokeError || r.error })
       }
 
       if (!id || !['pending', 'paid', 'cancelled', 'refunded'].includes(status)) {

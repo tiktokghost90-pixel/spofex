@@ -1,6 +1,7 @@
 import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus, markOrderMessageCancelled } from './lib'
-import { licenseConfigured, getCustomer, backendEligible, signedWebhookPost } from '../license/client'
+import { licenseConfigured, getCustomer, backendEligible } from '../license/client'
+import { processBackendRevokes } from '../license/revoke'
 
 // ---------- Duration helpers ----------
 
@@ -245,63 +246,13 @@ export const cancelPaidOrder = async (env: Env, orderId: string, actor?: { id?: 
 
   // Revoke backend subscriptions for fulfilled items — the backend is the
   // source of truth, so a cancelled order must not leave live subscriptions.
-  // externalIds are stable per item unit; the refund webhook is idempotent.
-  if (licenseConfigured(env)) {
-    try {
-      const items: any[] = (await env.DB.prepare(
-        `SELECT id, quantity, external_id, fulfillment_status FROM order_items WHERE order_id = ?`
-      ).bind(orderId).all<any>()).results
-      const order: any = await env.DB.prepare('SELECT short_id, id FROM orders WHERE id = ?').bind(orderId).first()
-      const base = `order_${order?.short_id || orderId.slice(0, 8)}_item_`
-      for (const item of items) {
-        if (item.fulfillment_status !== 'fulfilled') continue
-        const qty = Math.max(1, Math.floor(Number(item.quantity) || 1))
-        for (let u = 0; u < qty; u++) {
-          const unit0 = item.external_id || `${base}${item.id}`
-          const externalId = u === 0 ? unit0 : `${unit0}_u${u}`
-          try {
-            await signedWebhookPost(env, '/webhooks/refund', {
-              externalId,
-              action: 'revoke',
-              reason: 'order_cancelled',
-              provider: 'spofex',
-            })
-          } catch (e) {
-            console.error(`Backend revoke failed for ${externalId}:`, e)
-          }
-        }
-      }
-    } catch (e) {
-      console.error('Backend revoke on cancel failed:', e)
-    }
-  }
-
-  // Resync the shared role against backend truth + remaining D1 grants —
-  // idempotent PUT/DELETE so a cancelled order can't strip access another
-  // eligible subscription still needs, and can't leave access it shouldn't.
-  if (licenseConfigured(env) && order.discord_member_id) {
-    try {
-      const { customer } = await getCustomer(env, String(order.discord_member_id))
-      const s = await getDiscordSettings(env)
-      const backendKeeps = backendEligible(customer)
-      const stillNeeded: any = await env.DB.prepare(
-        `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ?`
-      ).bind(String(order.discord_member_id), s.subscriptionRoleId, Math.floor(Date.now() / 1000)).first()
-      if (s.guildId && s.subscriptionRoleId) {
-        const path = `/guilds/${s.guildId}/members/${order.discord_member_id}/roles/${s.subscriptionRoleId}`
-        if (backendKeeps || (stillNeeded?.c > 0)) {
-          await discordFetch(env, path, { method: 'PUT' }).catch(() => {})
-        } else {
-          await discordFetch(env, path, { method: 'DELETE' }).catch(() => {})
-        }
-      }
-    } catch (e) {
-      console.error('Role resync after cancel failed:', e)
-    }
-  }
+  // processBackendRevokes tracks per-item status, protects shared
+  // subscriptions (manual_review), records failures, and only resyncs the
+  // role once revocation is confirmed — never claims success otherwise.
+  const revoke = await processBackendRevokes(env, orderId)
 
   await markOrderMessageCancelled(env, orderId, actor?.name)
-  return { ok: true }
+  return { ok: true, revokeStatus: revoke.revokeStatus, revokeError: revoke.revokeError }
 }
 
 // End all active access a member has for one product (/removeaccess).
