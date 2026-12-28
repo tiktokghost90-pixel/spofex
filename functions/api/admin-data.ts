@@ -1,8 +1,8 @@
 import type { Env } from '../../types/env'
 import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense } from './discord/lib'
-import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled } from './discord/grants'
+import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled, cancelPaidOrder } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
-import { retryBackendRevoke } from './license/revoke'
+import { retryBackendRevoke, processBackendRevokes } from './license/revoke'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -287,8 +287,38 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       if (!order) return json({ error: 'Order not found' }, 404)
 
       if (status === 'refunded') {
+        // Payment refund status stays separate from backend revocation:
+        // mark refunded, revoke this order's D1 grants/codes, then run the
+        // SAME safe revocation service used by order cancellation. If
+        // backend revocation can't proceed safely the response flags it.
         await env.DB.prepare('UPDATE orders SET status = ?, updated_at = unixepoch() WHERE id = ?').bind(status, id).run()
-        return json({ success: true })
+        const grants = await env.DB.prepare(
+          'SELECT id FROM grants WHERE order_id = ? AND revoked = 0'
+        ).bind(id).all<any>()
+        for (const g of grants.results) {
+          await revokeGrant(env, g.id, { id: 'admin-panel', name: 'Admin panel' })
+        }
+        await env.DB.prepare(
+          `UPDATE codes SET status = 'available', order_id = NULL, sold_at = NULL WHERE order_id = ?`
+        ).bind(id).run()
+        const revoke = await processBackendRevokes(env, id)
+        return json({
+          success: true,
+          revoke_status: revoke.revokeStatus,
+          revoke_error: revoke.revokeError || null,
+          warning: ['failed', 'pending', 'manual_review'].includes(revoke.revokeStatus || '')
+            ? 'Payment marked refunded but backend access revocation needs attention — see revoke status.'
+            : undefined,
+        })
+      }
+
+      // Cancelling an already-PAID order must go through the full cancel
+      // pipeline (grants, codes, backend revoke) — updateOrderStatus only
+      // handles pending orders and would silently no-op here.
+      if (status === 'cancelled' && order.status === 'paid') {
+        const r = await cancelPaidOrder(env, id, { id: 'admin-panel', name: 'Admin panel' })
+        if (!r.ok) return json({ error: r.error || 'Failed' }, 400)
+        return json({ success: true, revoke_status: r.revokeStatus, revoke_error: r.revokeError || null })
       }
 
       // Shared logic with the Discord bot buttons — assigns code once, creates ticket on approval

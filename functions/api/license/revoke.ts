@@ -45,6 +45,36 @@ const otherValidPurchaseExists = async (env: Env, order: any, backendProduct: st
   return false
 }
 
+// Strict target verification — the backend refund endpoint matches the
+// subscription by tx.product + tx.typeName and FALLS BACK to the newest
+// non-revoked sub for that product. The backend keeps at most ONE
+// subscription per (Discord user, product), but we still refuse to call
+// revoke unless we can prove the live backend state matches this item's
+// purchase. Anything ambiguous -> manual_review, never a guessed revoke.
+const verifyRevokeTarget = (item: any, customer: any, backendProduct: string): { ok: boolean; manual?: boolean; error?: string } => {
+  const subs: any[] = Array.isArray(customer?.subscriptions) ? customer.subscriptions : []
+  const liveForProduct = subs.filter(s => s?.product === backendProduct && s?.status !== 'revoked')
+
+  if (item.backend_subscription_id) {
+    const target = subs.find(s => String(s?.id) === String(item.backend_subscription_id))
+    if (!target) {
+      return { ok: false, manual: true, error: 'Stored backend subscription id not found on the customer key — cannot verify revoke target' }
+    }
+    if (target.product !== backendProduct) {
+      return { ok: false, manual: true, error: `Backend subscription product mismatch ("${target.product}" != "${backendProduct}") — refusing to revoke` }
+    }
+    return { ok: true }
+  }
+
+  // No stored subscription id (e.g. key recovered via duplicate path):
+  // only safe when the product has at most one live subscription — which
+  // is guaranteed by the backend model, but verified here anyway.
+  if (liveForProduct.length > 1) {
+    return { ok: false, manual: true, error: `Ambiguous revoke target: ${liveForProduct.length} live "${backendProduct}" subscriptions and no stored subscription id` }
+  }
+  return { ok: true }
+}
+
 // Attempt backend revoke for every unit of one item. Returns the final
 // per-item status. Caller must hold the revoke claim.
 const revokeItemUnits = async (env: Env, order: any, item: any): Promise<{ status: string; error: string | null }> => {
@@ -78,8 +108,9 @@ const revokeItemUnits = async (env: Env, order: any, item: any): Promise<{ statu
 }
 
 // Process one item's revocation under an atomic claim so concurrent
-// cancel/retry requests can't double-run it.
-const processItem = async (env: Env, order: any, item: any): Promise<void> => {
+// cancel/retry requests can't double-run it. `customer` is the fetched
+// backend customer record (null when lookup failed — caller decides).
+const processItem = async (env: Env, order: any, item: any, customer: any, customerLookupFailed: boolean): Promise<void> => {
   const claimToken = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
   const claim = await env.DB.prepare(
     `UPDATE order_items SET backend_revoke_claim = ?, backend_revoke_claim_at = unixepoch()
@@ -101,6 +132,15 @@ const processItem = async (env: Env, order: any, item: any): Promise<void> => {
     const backendProduct = await backendProductForName(env, String(item.product_name || ''))
     if (!backendProduct) {
       await finish('manual_review', `Cannot map "${item.product_name}" to a backend product — verify license_product_map`)
+      return
+    }
+    if (customerLookupFailed) {
+      await finish('failed', 'Backend customer lookup failed — cannot verify revoke target, retry later')
+      return
+    }
+    const target = verifyRevokeTarget(item, customer, backendProduct)
+    if (!target.ok) {
+      await finish('manual_review', target.error || 'Revoke target could not be verified')
       return
     }
     if (await otherValidPurchaseExists(env, order, backendProduct)) {
@@ -192,8 +232,29 @@ export const processBackendRevokes = async (env: Env, orderId: string) => {
   const items = await env.DB.prepare(
     `SELECT * FROM order_items WHERE order_id = ? AND backend_revoke_status IN ('pending','failed','manual_review')`
   ).bind(orderId).all<any>()
-  for (const item of items.results || []) {
-    await processItem(env, order, item)
+
+  // Fetch the backend customer record ONCE — needed to verify revoke
+  // targets. A lookup failure marks items 'failed' (retryable), never
+  // proceeds with an unverified revoke.
+  let customer: any = null
+  let customerLookupFailed = false
+  const backendOn = licenseConfigured(env)
+  if (backendOn && order.discord_member_id && (items.results || []).length) {
+    try {
+      const res = await getCustomer(env, String(order.discord_member_id))
+      customer = res.customer
+    } catch (e) {
+      customerLookupFailed = true
+      console.error(`Revoke: customer lookup failed for order ${orderId}:`, e)
+    }
+  } else if (backendOn && (items.results || []).length) {
+    customerLookupFailed = true // fulfilled items imply a discord_member_id; missing = bad state
+  }
+
+  if (backendOn) {
+    for (const item of items.results || []) {
+      await processItem(env, order, item, customer, customerLookupFailed)
+    }
   }
 
   const revokeStatus = await recomputeOrderStatus(env, orderId)
