@@ -452,18 +452,6 @@ export const REMOVEACCESS_COMMAND = {
   ],
 }
 
-export const KEY_COMMAND = {
-  type: 1,
-  name: 'key',
-  description: 'Show your license key (private, owner only)',
-}
-
-export const STATUS_COMMAND = {
-  type: 1,
-  name: 'status',
-  description: 'Show your license and subscription status (private)',
-}
-
 export const LOOKUP_COMMAND = {
   type: 1,
   name: 'lookup',
@@ -473,7 +461,24 @@ export const LOOKUP_COMMAND = {
   ],
 }
 
-export const ALL_COMMANDS = [GIVEACCESS_COMMAND, GRANTS_COMMAND, CHECKACCESS_COMMAND, REMOVEACCESS_COMMAND, KEY_COMMAND, STATUS_COMMAND, LOOKUP_COMMAND]
+// /setupdate — publish a launcher release (admin only). Writes the release
+// manifest consumed by GET /api/release/latest and updates the persistent
+// Discord release card (same message, never duplicates).
+export const SETUPDATE_COMMAND = {
+  type: 1,
+  name: 'setupdate',
+  description: 'Publish a launcher release (admin only)',
+  options: [
+    { type: 3, name: 'version', description: 'Version number, e.g. 1.2.0', required: true },
+    { type: 3, name: 'filename', description: 'Release/executable name, e.g. SpoFexSetup-1.2.0.exe', required: true },
+    { type: 3, name: 'url', description: 'HTTPS download URL', required: true },
+    { type: 3, name: 'sha256', description: 'SHA-256 hex of the file (Get-FileHash)', required: true },
+    { type: 3, name: 'notes', description: 'Short release notes', required: false },
+    { type: 5, name: 'required', description: 'Force update before launcher use', required: false },
+  ],
+}
+
+export const ALL_COMMANDS = [GIVEACCESS_COMMAND, GRANTS_COMMAND, CHECKACCESS_COMMAND, REMOVEACCESS_COMMAND, LOOKUP_COMMAND, SETUPDATE_COMMAND]
 
 let registered = false
 

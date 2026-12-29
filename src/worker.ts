@@ -12,6 +12,7 @@ import { onRequestPost as discordInteractionsPost } from '../functions/api/disco
 import { onRequestGetStart as oauthStart, onRequestGetCallback as oauthCallback, onRequestGetWhoami as oauthWhoami } from '../functions/api/discord/oauth'
 import { runGrantExpiry } from '../functions/api/discord/grants'
 import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
+import { onRequestGet as releaseGet } from '../functions/api/release'
 
 interface Env {
   DB: D1Database
@@ -47,6 +48,12 @@ export default {
       if (path === '/api/admin' || path.startsWith('/api/admin/')) {
         const sub = path === '/api/admin' ? '' : path.slice('/api/admin/'.length)
         return handleAdminApi(request, env, sub)
+      }
+
+      // /api/release/latest — public launcher release manifest (written by /setupdate)
+      if (path === '/api/release/latest' || path === '/api/release') {
+        if (method === 'GET') return releaseGet({ request, env } as any)
+        return methodNotAllowed()
       }
 
       // /api/products

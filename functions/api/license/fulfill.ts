@@ -429,15 +429,36 @@ export const deliverOrderDM = async (env: Env, order: any, opts?: { onlyPending?
     `🔑 **Your license is ready — Order ${order.short_id || order.id}**`,
     '',
   ]
+
+  // Enrich each item with live backend subscription status/expiry.
+  let subs: any[] = []
+  try {
+    const { customer } = await getCustomer(env, String(order.discord_member_id))
+    subs = Array.isArray(customer?.subscriptions) ? customer.subscriptions : []
+  } catch { /* best-effort — DM still sends key + plan */ }
+
   for (const i of deliverable) {
     const key = await decryptKey(env, i.license_key)
     if (!key) {
       await env.DB.prepare(`UPDATE order_items SET delivery_status = 'failed', delivery_error = 'key decrypt failed' WHERE id = ?`).bind(i.id).run()
       continue
     }
-    lines.push(`• **${i.product_name} — ${i.plan_label}**`, `  \`${key}\``)
+    const label = norm(String(i.plan_label || ''))
+    const sub = subs.find((x: any) => norm(String(x?.typeName || '')) === label)
+      || subs.find((x: any) => label && norm(String(x?.typeName || '')).includes(label))
+    let detail = ''
+    if (sub) {
+      const st = String(sub.status || '')
+      if (sub.lifetime) detail = ' · never expires'
+      else if (sub.expiresAt) {
+        const ts = Math.floor(new Date(sub.expiresAt).getTime() / 1000)
+        if (Number.isFinite(ts)) detail = ` · ends <t:${ts}:F> (<t:${ts}:R>)`
+      }
+      if (st && st !== 'active') detail += ` · status: ${st}`
+    }
+    lines.push(`• **${i.product_name} — ${i.plan_label}**${detail}`, `  \`${key}\``)
   }
-  lines.push('', 'Activate it in the launcher with your Discord account. Keep this key private.')
+  lines.push('', 'Activate it in the launcher with your license key or Discord account. Keep this key private.')
   lines.push(`Track your order: ${order.order_token ? '#order/' + order.order_token : ''}`)
 
   const dm = await sendLicenseDM(env, String(order.discord_member_id), lines)

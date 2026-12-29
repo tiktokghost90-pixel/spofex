@@ -821,6 +821,133 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean) 
   }
 }
 
+// /setupdate — admin-only launcher release publisher. Writes the manifest
+// served at GET /api/release/latest and upserts ONE persistent Discord
+// release card (PATCH when it exists, POST once otherwise).
+const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
+  const app = whAppId(interaction, env)
+  const token = interaction.token
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
+
+  const deferred = json({ type: 5, data: { flags: 64 } })
+  const work = async () => {
+    try {
+      if (!guildId || !userId) {
+        await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
+        return
+      }
+      if (!(await isAdmin(env, guildId, userId))) {
+        await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
+        return
+      }
+
+      const opts = interaction.data?.options || []
+      const get = (n: string) => opts.find((o: any) => o.name === n)?.value
+      const version = String(get('version') || '').trim()
+      const filename = String(get('filename') || '').trim().replace(/[\r\n`]/g, '')
+      const url = String(get('url') || '').trim()
+      const sha256 = String(get('sha256') || '').trim().toLowerCase()
+      const notes = String(get('notes') || '').trim().slice(0, 1500)
+      const required = !!opts.find((o: any) => o.name === 'required')?.value
+
+      if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$/.test(version)) {
+        await safeEditOriginal(env, app, token, '⚠️ Version must look like `1.2.0`.')
+        return
+      }
+      let parsed: URL | null = null
+      try { parsed = new URL(url) } catch { /* invalid */ }
+      if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password || url.length > 500) {
+        await safeEditOriginal(env, app, token, '⚠️ Download URL must be a valid HTTPS URL.')
+        return
+      }
+      if (!/^[a-f0-9]{64}$/.test(sha256)) {
+        await safeEditOriginal(env, app, token, '⚠️ sha256 must be the 64-char hex hash of the file (PowerShell: `Get-FileHash .\\file.exe -Algorithm SHA256`).')
+        return
+      }
+      if (!filename || filename.length > 100) {
+        await safeEditOriginal(env, app, token, '⚠️ Invalid filename.')
+        return
+      }
+
+      const s = await getDiscordSettings(env)
+      if (!s.ordersChannelId) {
+        await safeEditOriginal(env, app, token, '⚠️ Orders channel not configured — cannot post the release card.')
+        return
+      }
+
+      // Preserve existing card ids + first-publish timestamp
+      const row: any = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'launcher_release'`).first()
+      let prev: any = {}
+      try { prev = row?.value ? JSON.parse(row.value) : {} } catch { prev = {} }
+      const now = Math.floor(Date.now() / 1000)
+      const release = {
+        version,
+        name: `SpoFex Launcher v${version}`,
+        filename,
+        url,
+        notes,
+        required,
+        sha256,
+        publishedAt: prev.publishedAt || now,
+        updatedAt: now,
+        card_channel_id: prev.card_channel_id || s.ordersChannelId,
+        card_message_id: prev.card_message_id || null,
+      }
+
+      const cardBody = {
+        content:
+          `## 🚀 **SPOFEX LAUNCHER — NEW RELEASE**\n` +
+          `**SpoFex Launcher v${version}**\n` +
+          `\`${filename}\`\n` +
+          `🕒 Last updated <t:${now}:F> · <t:${now}:R>\n` +
+          (required ? '⚠️ **Required update** — the launcher will ask you to update before continuing.\n' : '') +
+          (notes ? `\n> ${notes.replace(/\n/g, '\n> ')}\n` : ''),
+        components: [{
+          type: 1,
+          components: [{
+            type: 2, style: 5,
+            label: `Download ${filename}`.slice(0, 80),
+            url,
+          }],
+        }],
+        allowed_mentions: { parse: [] },
+      }
+
+      let cardMsgId = release.card_message_id
+      if (cardMsgId) {
+        try {
+          await discordFetch(env, `/channels/${release.card_channel_id}/messages/${cardMsgId}`, {
+            method: 'PATCH', body: JSON.stringify(cardBody),
+          })
+        } catch {
+          cardMsgId = null // card deleted — repost below
+        }
+      }
+      if (!cardMsgId) {
+        const msg: any = await discordFetch(env, `/channels/${release.card_channel_id}/messages`, {
+          method: 'POST', body: JSON.stringify(cardBody),
+        })
+        cardMsgId = msg?.id || null
+      }
+      release.card_message_id = cardMsgId
+
+      await env.DB.prepare(
+        'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
+      ).bind('launcher_release', JSON.stringify(release)).run()
+
+      await safeEditOriginal(env, app, token,
+        `✅ **Release published** — SpoFex Launcher **v${version}**\n` +
+        `Manifest: \`GET /api/release/latest\` · Card: ${cardMsgId ? 'updated' : 'posted'} in <#${release.card_channel_id}>`)
+    } catch (e) {
+      console.error('/setupdate failed:', e)
+      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to publish release'}`)
+    }
+  }
+  if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+  return deferred
+}
+
 // /lookup — admin-only view of ANOTHER member's license. Never includes
 // plaintext: admins see status + key preview only.
 const handleLookup = async (env: Env, interaction: any) => {
@@ -881,9 +1008,8 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
       else if (name === 'grants') res = await handleGrants(env, interaction)
       else if (name === 'checkaccess') res = await handleCheckAccess(env, interaction)
       else if (name === 'removeaccess') res = await handleRemoveAccess(env, interaction)
-      else if (name === 'key') res = await handleMyLicense(env, interaction, true)
-      else if (name === 'status') res = await handleMyLicense(env, interaction, false)
       else if (name === 'lookup') res = await handleLookup(env, interaction)
+      else if (name === 'setupdate') res = await handleSetUpdate(env, interaction, ctx)
       else res = reply('Unknown command.')
     // MESSAGE_COMPONENT (buttons)
     } else if (interaction.type === 3) {
