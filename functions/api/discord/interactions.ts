@@ -2,7 +2,7 @@ import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, botChannelPermissions } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
-import { buildLicenseCard } from './licensecard'
+import { buildLicenseCard, timeLeftBreakdown } from './licensecard'
 import { listProductBackendSubs, revokeSelectedBackendSub } from '../license/revoke'
 
 const hexToBytes = (hex: string) => {
@@ -912,7 +912,8 @@ const handleCheckAccess = async (env: Env, interaction: any) => {
         return `• ${name} · inactive · expires ${expiryText(g)}`
       }
       if (g.expires_at > now) {
-        return `• ${name} · expires ${expiryText(g)}`
+        const left = g.expires_at >= 4102444800 ? '' : ` · ⏱ ${timeLeftBreakdown(g.expires_at)} left`
+        return `• ${name} · expires ${expiryText(g)}${left}`
       }
       return `• ${name} · ended ${expiryText(g)}`
     }

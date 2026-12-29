@@ -187,6 +187,19 @@ export const revealKey = async (env: Env, keyOrId: string) => {
   return { status: res.status, ok: res.ok, json: res.json, raw: res.raw }
 }
 
+// Revoke ONE exact subscription by its backend subdocument id
+// (POST /bot/customers/:discordId/subscriptions/:subId/revoke).
+// Access revocation only — never a financial refund. Idempotent:
+// already-revoked returns { ok:true, alreadyRevoked:true }.
+export const revokeSubscriptionById = async (env: Env, discordId: string, subId: string) => {
+  const res = await botFetch(
+    env,
+    `/bot/customers/${encodeURIComponent(discordId)}/subscriptions/${encodeURIComponent(subId)}/revoke`,
+    { method: 'POST', body: JSON.stringify({ reason: 'admin_removeaccess' }) }
+  )
+  return { status: res.status, ok: res.ok, json: res.json, raw: res.raw }
+}
+
 // Full serialized key info (hwidBound, frozen, subscriptions, ...).
 // json.key is the serializeKey document — never contains plaintext
 // unless the backend stored a legacy plaintext `key` field.

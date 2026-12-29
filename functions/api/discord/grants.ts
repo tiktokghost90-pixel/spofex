@@ -2,6 +2,7 @@ import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus, markOrderMessageCancelled } from './lib'
 import { licenseConfigured, getCustomer, backendEligible } from '../license/client'
 import { processBackendRevokes, revokeBackendProductAccess, resyncRoleForMember } from '../license/revoke'
+import { timeLeftBreakdown } from './licensecard'
 
 // ---------- Duration helpers ----------
 
@@ -403,8 +404,9 @@ export const buildGrantsView = async (env: Env, page = 0) => {
 
   const who = (g: any) => (g.discord_user ? `${g.discord_user} (<@${g.member_id}>)` : `<@${g.member_id}>`)
   const expiryLabel = (g: any) => isLifetimeExpiry(g.expires_at) ? 'Never expires' : `<t:${g.expires_at}:R> · <t:${g.expires_at}:F>`
+  const remainingLabel = (g: any) => (g.status === 'Active' && !isLifetimeExpiry(g.expires_at)) ? ` · ⏱ ${timeLeftBreakdown(g.expires_at)} left` : ''
   const lines = items.map((g: any) =>
-    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires ${expiryLabel(g)} — **${g.status}**${g.added_by ? ` — added by ${g.added_by}` : ''}`
+    `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires ${expiryLabel(g)}${remainingLabel(g)} — **${g.status}**${g.added_by ? ` — added by ${g.added_by}` : ''}`
   )
   const content = items.length
     ? `**Access Grants** (page ${page + 1}/${pages})\n\n${lines.join('\n')}`

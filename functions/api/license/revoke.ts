@@ -1,7 +1,7 @@
 import type { Env } from '../../../types/env'
 import {
   licenseConfigured, getCustomer, backendEligible, signedWebhookPost,
-  resolveBackendProduct,
+  resolveBackendProduct, revokeSubscriptionById,
 } from './client'
 import { discordFetch, getDiscordSettings } from '../discord/lib'
 
@@ -343,22 +343,6 @@ const collectProductPurchaseRefs = async (
   return [...refs.entries()].map(([externalId, hint]) => ({ externalId, hint }))
 }
 
-const normTxt = (s: any) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
-
-// Mirror of the backend refund target pick (webhooks.js /refund): among
-// non-revoked subs for the tx's product, best = typeName match first,
-// then effective-active before pending/expired. Used to predict — and
-// verify — exactly which subscription a refund will revoke.
-const predictRefundTarget = (subs: any[], product: string, typeName: string): any => {
-  // Backend compares typeName with strict === — mirror that exactly.
-  const score = (s: any) =>
-    (String(s?.typeName || '') === String(typeName || '') ? 0 : 2) +
-    (String(s?.status || '') === 'active' ? 0 : 1)
-  return (subs || [])
-    .filter((s: any) => s?.product === product && s?.status !== 'revoked')
-    .sort((a: any, b: any) => score(a) - score(b))[0] || null
-}
-
 // List a member's removable backend subscriptions for one store product.
 // "Removable" = effective status active | pending | expired (never
 // revoked). Pending subs are included — they never needed activation.
@@ -379,12 +363,13 @@ export const listProductBackendSubs = async (
 }
 
 // Revoke ONE specific backend subscription (by serialized sub.id) for a
-// member+store product. The backend only revokes via /webhooks/refund by
-// purchase externalId and picks the best-matching sub itself — so we
-// predict the target per purchase reference, only call when the predicted
-// target IS the selected sub, then re-fetch and verify the selected sub
-// actually ended up revoked. Anything ambiguous -> clear error, never a
-// guessed revoke.
+// member+store product via the exact-ID bot endpoint
+// (POST /bot/customers/:discordId/subscriptions/:subId/revoke).
+// This is ACCESS revocation only — no PurchaseTransaction is touched,
+// so no financial refund can occur. Works for active, pending (never
+// activated — no HWID needed) and expired subs; already-revoked is an
+// idempotent no-op. After the call we re-fetch and verify the EXACT
+// sub id ended up revoked — success is never claimed otherwise.
 export const revokeSelectedBackendSub = async (
   env: Env,
   opts: { memberId: string; productId: string; productName?: string | null; subId: string; actor?: { id?: string; name?: string } }
@@ -402,67 +387,23 @@ export const revokeSelectedBackendSub = async (
   }
   if (sub.status === 'revoked') return { ok: false, error: 'Selected subscription is already revoked' }
 
-  // Shared-subscription guard — identical to whole-product revocation.
-  if (await paidOrderUsesBackendProduct(env, opts.memberId, backendProduct)) {
-    return {
-      ok: false, shared: true,
-      error: `Backend keeps one shared "${backendProduct}" subscription — a paid order still uses it. Revoke via order cancellation or resolve manually.`,
-    }
-  }
-
-  const refs = await collectProductPurchaseRefs(env, opts.memberId, opts.productId, opts.productName)
-  if (!refs.length) {
-    return {
-      ok: false,
-      error: `Backend subscription "${sub.typeName || backendProduct}" exists but no purchase reference was found for this access — manual backend revocation required.`,
-    }
-  }
-
-  // Rank purchase references by how well their plan/type hint matches the
-  // selected sub's typeName — the tx typeName is what the backend matches on.
-  const hintScore = (hint: string | null) => {
-    const h = normTxt(hint)
-    const t = normTxt(sub.typeName)
-    if (!h || !t) return 1
-    if (h === t || h.includes(t) || t.includes(h)) return 0
-    return 1
-  }
-  const ordered = [...refs].sort((a, b) => hintScore(a.hint) - hintScore(b.hint))
-
-  // Pick the first reference whose predicted refund target IS the selected
-  // sub. typeName guess = hint (plan label ≈ custom typeName / catalog name).
-  let chosen: { externalId: string; typeName: string } | null = null
-  for (const r of ordered) {
-    const guess = r.hint || String(sub.typeName || '')
-    const predicted = predictRefundTarget(allSubs, backendProduct, guess)
-    if (predicted && String(predicted.id) === String(sub.id)) {
-      chosen = { externalId: r.externalId, typeName: guess }
-      break
-    }
-  }
-  if (!chosen) {
-    return {
-      ok: false,
-      error: `Cannot safely isolate "${sub.typeName || 'this'}" — multiple "${backendProduct}" subscriptions exist and no purchase reference provably targets it. Resolve manually in the backend.`,
-    }
-  }
-
+  // Exact-ID revocation — the backend targets this subdocument _id only;
+  // sibling subs (same or other products) cannot be affected.
   let res: any
   try {
-    res = await signedWebhookPost(env, '/webhooks/refund', {
-      externalId: chosen.externalId,
-      action: 'revoke',
-      reason: 'admin_removeaccess',
-      provider: 'spofex',
-    })
+    res = await revokeSubscriptionById(env, opts.memberId, String(sub.id))
   } catch (e) {
     return { ok: false, error: `Backend revoke call failed: ${e instanceof Error ? e.message : e}` }
   }
-  if (!(res.status === 200 && res.json?.ok)) {
+  if (res.status === 404) {
+    return { ok: false, error: 'Backend reports this subscription no longer exists (stale selection) — run /removeaccess again.' }
+  }
+  if (!(res.ok && res.json?.ok)) {
     return { ok: false, error: `Backend rejected revocation: HTTP ${res.status} ${(res.json?.error || res.raw || '').slice(0, 200)}` }
   }
 
-  // Verify against live backend state — never trust the call alone.
+  // Verify against live backend state — the EXACT selected sub id must
+  // now be revoked. Never report success without this check.
   const { customer: after } = await getCustomer(env, opts.memberId)
   const afterSubs: any[] = Array.isArray(after?.subscriptions) ? after.subscriptions : []
   const afterSub = afterSubs.find((s: any) => String(s?.id) === String(sub.id))
@@ -470,7 +411,7 @@ export const revokeSelectedBackendSub = async (
     return {
       ok: false,
       wrongTarget: true,
-      error: `Backend processed the refund but "${sub.typeName || 'the selected subscription'}" is still active — a different subscription may have been revoked. Manual review required.`,
+      error: `Backend accepted the revoke but "${sub.typeName || 'the selected subscription'}" still shows as ${afterSub?.status || 'missing'} — manual review required.`,
     }
   }
 

@@ -20,21 +20,54 @@ const SUB_STATUS: Record<string, string> = {
   revoked: '⚫ Revoked',
 }
 
+// Human-readable remaining-time breakdown computed from the backend's
+// actual expiresAt (unix seconds) minus NOW — a snapshot at render time.
+// Discord's <t:..:R> alongside it keeps ticking client-side, so the pair
+// is both precise and live. Seconds only appear under one hour.
+export const timeLeftBreakdown = (expiresAtSec: number, nowMs: number = Date.now()): string => {
+  const ms = expiresAtSec * 1000 - nowMs
+  if (ms <= 0) return 'Expired'
+  const s = Math.floor(ms / 1000)
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = s % 60
+  if (!d && !h && !m) return sec ? `${sec} second${sec === 1 ? '' : 's'}` : 'less than a minute'
+  const parts: string[] = []
+  if (d) parts.push(`${d} day${d === 1 ? '' : 's'}`)
+  if (h) parts.push(`${h} hour${h === 1 ? '' : 's'}`)
+  parts.push(`${m} minute${m === 1 ? '' : 's'}`)
+  if (!d && !h && sec) parts.push(`${sec} second${sec === 1 ? '' : 's'}`)
+  return parts.join(', ')
+}
+
+// expiresAt (ISO string or ms) -> unix seconds, or null when unusable.
+export const expiryUnix = (v: any): number | null => {
+  if (v == null || v === '') return null
+  const ms = v instanceof Date ? v.getTime() : new Date(v).getTime()
+  if (!Number.isFinite(ms)) return null
+  return Math.floor(ms / 1000)
+}
+
 const subLine = (s: any): string => {
   const product = String(s?.product || 'unknown')
   const name = String(s?.typeName || 'Subscription')
   const raw = String(s?.status || 'unknown')
   const status = SUB_STATUS[raw] || `❔ ${raw}`
   const awaiting = s?.pending && raw === 'active' ? ' (awaiting activation)' : ''
-  let when = ''
-  if (s?.lifetime) when = ' · never expires'
-  else if (s?.expiresAt) {
-    const ts = Math.floor(new Date(s.expiresAt).getTime() / 1000)
-    // <t:R> auto-updates client-side ("in 6 days" / "6 days ago");
-    // <t:F> shows the exact date/time. No static countdown text.
-    when = Number.isFinite(ts) ? ` · ends <t:${ts}:F> (<t:${ts}:R>)` : ''
+  const head = `• **${product} — ${name}**: ${status}${awaiting}`
+
+  if (s?.lifetime) return `${head}\n  ♾️ Never expires`
+
+  const ts = expiryUnix(s?.expiresAt)
+  if (ts == null) {
+    // Pending subs have no expiresAt until first activation — say so
+    // instead of inventing a countdown.
+    return s?.pending || raw === 'pending'
+      ? `${head}\n  ⏱ Pending — time starts on first activation`
+      : `${head}\n  ⚠️ Expiry unavailable`
   }
-  return `• **${product} — ${name}**: ${status}${awaiting}${when}`
+  return `${head}\n  ⏱ ${timeLeftBreakdown(ts)} left · ends <t:${ts}:F> (<t:${ts}:R>)`
 }
 
 // Returns { ok, content } — content is safe to show ephemerally.
