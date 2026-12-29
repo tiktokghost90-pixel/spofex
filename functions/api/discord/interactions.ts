@@ -3,7 +3,7 @@ import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrd
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard } from './licensecard'
-import { licenseConfigured, getCustomer, resolveBackendProduct } from '../license/client'
+import { listProductBackendSubs, revokeSelectedBackendSub } from '../license/revoke'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -61,6 +61,10 @@ const embedKind = (content: string): keyof typeof EMBED_COLORS => {
   return 'neutral'
 }
 
+// Discord mention markup — embed TITLES never render mentions (they'd show
+// as raw "<@123>"), so a first line containing one must stay in the body.
+const MENTION_RE = /<[@#][!&]?\d{5,25}>|@everyone|@here/
+
 // content -> Discord embed object. Keeps ALL text (markdown preserved).
 const asEmbed = (content: string): any => {
   const text = String(content || '').slice(0, 3900)
@@ -68,9 +72,10 @@ const asEmbed = (content: string): any => {
   const firstLine = nl === -1 ? text : text.slice(0, nl)
   const rest = nl === -1 ? '' : text.slice(nl + 1)
   const singleLine = !rest.trim()
+  const titleSafe = !MENTION_RE.test(firstLine)
   return {
-    title: singleLine ? 'SpoFex' : firstLine.replace(/^[*_`#>\s]+|[*_`#>\s]+$/g, '').slice(0, 256) || 'SpoFex',
-    description: singleLine ? text : (rest.trim() || firstLine).slice(0, 3900),
+    title: singleLine || !titleSafe ? 'SpoFex' : firstLine.replace(/^[*_`#>\s]+|[*_`#>\s]+$/g, '').slice(0, 256) || 'SpoFex',
+    description: singleLine || !titleSafe ? text : (rest.trim() || firstLine).slice(0, 3900),
     color: EMBED_COLORS[embedKind(text)],
     footer: { text: 'SpoFex' },
     timestamp: new Date().toISOString(),
@@ -492,6 +497,58 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
     return deferred
   }
 
+  // /removeaccess subscription picker (ephemeral select menu)
+  if (customId.startsWith('ra_pick:')) {
+    const deferred = deferEphemeral() // type 6 — edits the ephemeral picker message
+    const work = async () => {
+      try {
+        if (!guildId || !userId) {
+          await safeEditOriginal(env, app, token, 'This can only be used inside the server.')
+          return
+        }
+        // Re-validate admin on EVERY component interaction — never trust
+        // that the picker was only shown to an admin.
+        if (!(await isAdmin(env, guildId, userId))) {
+          await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
+          return
+        }
+        const parts = customId.split(':')
+        const memberId = parts[1]
+        const productId = parts.slice(2).join(':')
+        const picked = String(interaction.data?.values?.[0] || '')
+        if (!memberId || !productId || !picked) {
+          await safeEditOriginal(env, app, token, 'Invalid selection — run /removeaccess again.')
+          return
+        }
+        const product: any = await env.DB.prepare('SELECT name FROM products WHERE id = ?').bind(productId).first()
+        const productName = product?.name || productId
+
+        // Revalidate the picked sub against LIVE backend state — stale or
+        // already-revoked selections are rejected, never executed blindly.
+        const list = await listProductBackendSubs(env, memberId, productId, productName)
+        if (!list.ok) {
+          await safeEditOriginal(env, app, token, `⚠️ Could not reach the license backend: ${list.error || 'unknown error'}`)
+          return
+        }
+        const sub = (list.subs || []).find((s: any) => String(s?.id) === picked)
+        if (!sub) {
+          await safeEditOriginal(env, app, token,
+            '⚠️ That subscription is no longer removable (already revoked or changed). Run /removeaccess again for the current list.')
+          return
+        }
+        await editOriginal(env, app, token, withEmbeds({
+          content: `Confirm removal for <@${memberId}>:\n**${productName} — ${sub.typeName || 'Subscription'}**\nStatus: **${raSubStatus(sub)}** · ${raSubWhen(sub)}\nOnly this subscription is revoked — other products and subscriptions are untouched.`,
+          components: raConfirmComponents(memberId, productId, String(sub.id)),
+        }))
+      } catch (e) {
+        console.error('ra_pick failed:', e)
+        await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
+      }
+    }
+    if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+    return deferred
+  }
+
   // /removeaccess confirmation button (lives on the ephemeral reply)
   if (customId.startsWith('ra_confirm:')) {
     const deferred = deferEphemeral()
@@ -505,25 +562,84 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
           await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
           return
         }
-        const [, memberId, ...rest] = customId.split(':')
-        const productId = rest.join(':')
+        // ra_confirm:{memberId}:{productId}:{subId?} — subId empty means
+        // "resolve at click time" (legacy buttons + D1-only cleanup).
+        const parts = customId.split(':')
+        const memberId = parts[1]
+        const productId = parts[2]
+        const subId = parts.slice(3).join(':') || null
         const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
-        const result = await endProductAccess(env, memberId, productId, actor)
-        if (!result.ok) {
+        const product: any = await env.DB.prepare('SELECT name FROM products WHERE id = ?').bind(productId).first()
+        const productName = product?.name || productId
+
+        let result: any
+        if (subId) {
+          // Specific subscription selected — revoke exactly that one.
+          result = await revokeSelectedBackendSub(env, { memberId, productId, productName, subId, actor })
+        } else {
+          // No sub chosen: re-resolve live state. >1 subs -> make the admin
+          // pick (never bulk-revoke); 1 -> revoke it; 0 -> D1 grant cleanup.
+          const list = await listProductBackendSubs(env, memberId, productId, productName)
+          if (!list.ok) {
+            // Backend unreachable at click time — fall back to the
+            // whole-product path which reports backend failure honestly.
+            result = await endProductAccess(env, memberId, productId, actor)
+          } else {
+          const subs: any[] = list.subs || []
+          if (subs.length > 1) {
+            await editOriginal(env, app, token, withEmbeds({
+              content: `<@${memberId}> has **${subs.length}** subscriptions for **${productName}**. Select exactly which one to remove — nothing else will be touched.`,
+              components: raPickerComponents(memberId, productId, subs),
+            }))
+            return
+          }
+          if (subs.length === 1) {
+            result = await revokeSelectedBackendSub(env, { memberId, productId, productName, subId: String(subs[0].id), actor })
+          } else {
+            result = await endProductAccess(env, memberId, productId, actor)
+          }
+          }
+        }
+
+        if (result?.revoked) {
+          const extra = result.grantsRevoked
+            ? `\nAlso removed **${result.grantsRevoked}** D1 grant record(s).`
+            : result.remainingLive
+              ? `\nℹ️ ${result.remainingLive} other subscription(s) for this product remain active.`
+              : ''
           await safeEditOriginal(env, app, token,
-            `⚠️ Removed **${result.count}** D1 grant(s), but backend revocation failed: ${result.backend?.error || 'unknown'} — access may still be active. Resolve manually.`)
+            `✅ Backend confirmed revocation of **${result.typeName || 'subscription'}** for <@${memberId}>.${extra}\nThe role now reflects remaining access.`)
           return
         }
-        const b = result.backend || {}
-        const backendNote = b.skipped
-          ? ''
-          : b.shared
-            ? `\n⚠️ Backend: ${b.error}`
-            : b.ok
-              ? `\nBackend: ✅ revoked ${b.revoked ?? 0} purchase reference(s)${b.note ? ` (${b.note})` : ''}`
-              : `\n⚠️ Backend: ${b.error || 'revocation incomplete'}`
-        await safeEditOriginal(env, app, token,
-          `✅ Removed **${result.count}** subscription(s) for <@${memberId}>.${backendNote}\nThe role now reflects remaining grants + backend state.`)
+        if (result?.ok === false) {
+          await safeEditOriginal(env, app, token,
+            `⚠️ ${result.error || 'Revocation failed'}${result.wrongTarget ? ' — a different subscription may have been affected; check the backend manually.' : ''}`)
+          return
+        }
+        // Product has no license mapping — fall back to D1 grant cleanup.
+        if (result?.ok && result?.skipped) {
+          result = await endProductAccess(env, memberId, productId, actor)
+        }
+        // Legacy whole-product path result (endProductAccess shape).
+        if (result && typeof result.count === 'number') {
+          if (!result.ok) {
+            await safeEditOriginal(env, app, token,
+              `⚠️ Removed **${result.count}** D1 grant(s), but backend revocation failed: ${result.backend?.error || 'unknown'} — access may still be active. Resolve manually.`)
+            return
+          }
+          const b = result.backend || {}
+          const backendNote = b.skipped
+            ? ''
+            : b.shared
+              ? `\n⚠️ Backend: ${b.error}`
+              : b.ok
+                ? `\nBackend: ✅ revoked ${b.revoked ?? 0} purchase reference(s)${b.note ? ` (${b.note})` : ''}`
+                : `\n⚠️ Backend: ${b.error || 'revocation incomplete'}`
+          await safeEditOriginal(env, app, token,
+            `✅ Removed **${result.count}** subscription(s) for <@${memberId}>.${backendNote}\nThe role now reflects remaining grants + backend state.`)
+          return
+        }
+        await safeEditOriginal(env, app, token, '⚠️ Unexpected result — check the backend manually.')
       } catch (e) {
         console.error('ra_confirm failed:', e)
         await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
@@ -784,22 +900,21 @@ const handleCheckAccess = async (env: Env, interaction: any) => {
     }
 
     const expiryText = (g: any) =>
-      g.expires_at >= 4102444800 ? 'Never expires' : `<t:${g.expires_at}:d>`
+      g.expires_at >= 4102444800 ? 'Never expires' : `<t:${g.expires_at}:F> (<t:${g.expires_at}:R>)`
 
     const fmt = (g: any) => {
       const name = `**${g.rp || g.product_id || '?'} — ${g.rpl || g.plan_id}**`
       if (g.revoked) {
-        const when = g.removed_at ? ` · removed <t:${g.removed_at}:d> by ${g.removed_by || 'system'}` : ` · ended <t:${g.expires_at}:d>`
+        const when = g.removed_at ? ` · removed <t:${g.removed_at}:R> by ${g.removed_by || 'system'}` : ` · ended ${expiryText(g)}`
         return `• ${name}${when}`
       }
       if (g.disabled) {
         return `• ${name} · inactive · expires ${expiryText(g)}`
       }
       if (g.expires_at > now) {
-        const left = g.expires_at >= 4102444800 ? '' : ` · ${Math.ceil((g.expires_at - now) / 86400)}d left`
-        return `• ${name} · expires ${expiryText(g)}${left}`
+        return `• ${name} · expires ${expiryText(g)}`
       }
-      return `• ${name} · ended <t:${g.expires_at}:d>`
+      return `• ${name} · ended ${expiryText(g)}`
     }
 
     // Three sections: Active (incl. inactive-but-unexpired), Revoked, Ended.
@@ -841,7 +956,45 @@ const handleCheckAccess = async (env: Env, interaction: any) => {
   }
 }
 
-// /removeaccess — confirm, then end a member's access to one product
+// ---------- /removeaccess: per-subscription selection ----------
+// Select-menu labels are PLAIN TEXT — no markdown/timestamps render there,
+// so option text uses readable dates, never <@id> or <t:..> markup.
+const RA_SUB_STATUS: Record<string, string> = {
+  active: 'Active',
+  pending: 'Pending (never activated)',
+  expired: 'Expired',
+}
+const raSubStatus = (s: any) => RA_SUB_STATUS[String(s?.status || '')] || String(s?.status || 'unknown')
+const raSubWhen = (s: any) =>
+  s?.lifetime ? 'lifetime' : s?.expiresAt ? `ends ${new Date(s.expiresAt).toISOString().slice(0, 10)}` : 'no expiry'
+
+const raPickerComponents = (memberId: string, productId: string, subs: any[]) => [{
+  type: 1,
+  components: [{
+    type: 3,
+    custom_id: `ra_pick:${memberId}:${productId}`,
+    placeholder: 'Select the subscription to remove',
+    min_values: 1,
+    max_values: 1,
+    options: subs.slice(0, 25).map((s: any) => ({
+      label: `${String(s?.typeName || 'Subscription').slice(0, 40)} — ${raSubStatus(s)}`.slice(0, 100),
+      description: `${raSubWhen(s)} • id …${String(s?.id || '').slice(-6)}`.slice(0, 100),
+      value: String(s?.id || '').slice(0, 100),
+    })),
+  }],
+}]
+
+const raConfirmComponents = (memberId: string, productId: string, subId: string | null) => [{
+  type: 1,
+  components: [
+    { type: 2, style: 4, label: 'Yes, remove access', custom_id: `ra_confirm:${memberId}:${productId}:${subId || ''}` },
+    { type: 2, style: 2, label: 'Cancel', custom_id: `ra_dismiss:${memberId}:${productId}` },
+  ],
+}]
+
+// /removeaccess — pick the exact subscription, confirm, then revoke it
+// in the backend. Active AND pending subs are removable; selection is
+// always ephemeral + admin-revalidated at every step.
 const handleRemoveAccess = async (env: Env, interaction: any) => {
   const guildId = interaction.guild_id
   const userId = interaction.member?.user?.id
@@ -859,39 +1012,69 @@ const handleRemoveAccess = async (env: Env, interaction: any) => {
     if (!memberId || !productId) return reply('Missing user or product.')
 
     const product: any = await env.DB.prepare('SELECT name FROM products WHERE id = ?').bind(productId).first()
+    const productName = product?.name || productId
     const count: any = await env.DB.prepare(
       'SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0'
     ).bind(memberId, productId).first()
 
-    // Backend may still hold a live subscription even when D1 grants are
-    // gone (e.g. a previous removal only touched D1) — count it too so the
-    // admin can actually finish the removal.
-    let backendLive = 0
-    if (licenseConfigured(env)) {
-      try {
-        const { customer } = await getCustomer(env, memberId)
-        const bp = await resolveBackendProduct(env, { productId, productName: product?.name })
-        backendLive = (Array.isArray(customer?.subscriptions) ? customer.subscriptions : [])
-          .filter((s: any) => s?.product === bp && s?.status !== 'revoked').length
-      } catch { /* backend unreachable — D1 count still applies */ }
+    // Removable backend subscriptions (active + pending + expired,
+    // never revoked) — the backend is the access source of truth.
+    const list = await listProductBackendSubs(env, memberId, productId, productName)
+    if (!list.ok) {
+      // Backend unreachable — still allow D1 grant cleanup, but say so.
+      if (count?.c > 0) {
+        return json({
+          type: 4,
+          data: withEmbeds({
+            content: `⚠️ License backend unreachable (${list.error || 'unknown error'}). You can still remove **${count.c}** D1 grant record(s) for <@${memberId}>'s **${productName}** — backend subscriptions (if any) will NOT be revoked.`,
+            flags: 64,
+            components: raConfirmComponents(memberId, productId, null),
+          }),
+        })
+      }
+      return reply(`⚠️ Could not reach the license backend: ${list.error || 'unknown error'}`)
+    }
+    const subs: any[] = list.subs || []
+
+    if (!subs.length && !(count?.c > 0)) {
+      return reply(`ℹ️ <@${memberId}> has no subscriptions for **${productName}**.`)
     }
 
-    if (!(count?.c > 0) && !backendLive) {
-      return reply(`ℹ️ <@${memberId}> has no subscriptions for **${product?.name || productId}**.`)
+    // No backend subs but D1 grant records exist → D1-only cleanup confirm.
+    if (!subs.length) {
+      return json({
+        type: 4,
+        data: withEmbeds({
+          content: `Remove <@${memberId}>'s access to **${productName}**? No live backend subscription exists — this removes **${count.c}** D1 grant record(s) only.`,
+          flags: 64,
+          components: raConfirmComponents(memberId, productId, null),
+        }),
+      })
     }
 
+    // Exactly one candidate → straight to confirmation.
+    if (subs.length === 1) {
+      const s = subs[0]
+      const status = raSubStatus(s)
+      const when = raSubWhen(s)
+      return json({
+        type: 4,
+        data: withEmbeds({
+          content: `Remove <@${memberId}>'s **${productName} — ${s.typeName || 'Subscription'}** subscription?\nStatus: **${status}** · ${when}\nOnly this subscription is revoked — other products and subscriptions are untouched.`,
+          flags: 64,
+          components: raConfirmComponents(memberId, productId, String(s.id)),
+        }),
+      })
+    }
+
+    // Multiple candidates → ephemeral select menu; the admin picks exactly
+    // which subscription to remove.
     return json({
       type: 4,
       data: withEmbeds({
-        content: `Remove <@${memberId}>'s access to **${product?.name || productId}**? This ends **${count.c}** D1 subscription(s)${backendLive ? ` and revokes ${backendLive} backend subscription(s)` : ''}. The role is removed only if no other active access needs it.`,
+        content: `<@${memberId}> has **${subs.length}** subscriptions for **${productName}**. Select exactly which one to remove — nothing else will be touched.`,
         flags: 64,
-        components: [{
-          type: 1,
-          components: [
-            { type: 2, style: 4, label: 'Yes, remove access', custom_id: `ra_confirm:${memberId}:${productId}` },
-            { type: 2, style: 2, label: 'Cancel', custom_id: `ra_dismiss:${memberId}:${productId}` },
-          ],
-        }],
+        components: raPickerComponents(memberId, productId, subs),
       }),
     })
   } catch (e) {

@@ -30,11 +30,11 @@ const subLine = (s: any): string => {
   if (s?.lifetime) when = ' · never expires'
   else if (s?.expiresAt) {
     const ts = Math.floor(new Date(s.expiresAt).getTime() / 1000)
-    when = Number.isFinite(ts) ? ` · ends <t:${ts}:R>` : ''
+    // <t:R> auto-updates client-side ("in 6 days" / "6 days ago");
+    // <t:F> shows the exact date/time. No static countdown text.
+    when = Number.isFinite(ts) ? ` · ends <t:${ts}:F> (<t:${ts}:R>)` : ''
   }
-  const left = s?.remainingSeconds != null && !s?.lifetime
-    ? ` (${Math.max(0, Math.ceil(Number(s.remainingSeconds) / 86400))}d left)` : ''
-  return `• **${product} — ${name}**: ${status}${awaiting}${when}${left}`
+  return `• **${product} — ${name}**: ${status}${awaiting}${when}`
 }
 
 // Returns { ok, content } — content is safe to show ephemerally.

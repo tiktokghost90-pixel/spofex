@@ -402,7 +402,7 @@ export const buildGrantsView = async (env: Env, page = 0) => {
   const items = all.slice(page * GRANTS_PAGE_SIZE, (page + 1) * GRANTS_PAGE_SIZE)
 
   const who = (g: any) => (g.discord_user ? `${g.discord_user} (<@${g.member_id}>)` : `<@${g.member_id}>`)
-  const expiryLabel = (g: any) => isLifetimeExpiry(g.expires_at) ? 'Never expires' : `<t:${g.expires_at}:R>`
+  const expiryLabel = (g: any) => isLifetimeExpiry(g.expires_at) ? 'Never expires' : `<t:${g.expires_at}:R> · <t:${g.expires_at}:F>`
   const lines = items.map((g: any) =>
     `• ${who(g)} — ${g.rp || g.product_id || '?'} / ${g.rpl || g.plan_id} — expires ${expiryLabel(g)} — **${g.status}**${g.added_by ? ` — added by ${g.added_by}` : ''}`
   )
