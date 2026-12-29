@@ -10,6 +10,7 @@ import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
 import { onRequestGet as proofGet, onRequestPost as proofPost } from '../functions/api/proof'
 import { onRequestPost as discordInteractionsPost } from '../functions/api/discord/interactions'
 import { onRequestGetStart as oauthStart, onRequestGetCallback as oauthCallback, onRequestGetWhoami as oauthWhoami } from '../functions/api/discord/oauth'
+import { onRequestPost as discordUnlink } from '../functions/api/discord/unlink'
 import { runGrantExpiry } from '../functions/api/discord/grants'
 import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
 import { onRequestGet as releaseGet } from '../functions/api/release'
@@ -91,6 +92,10 @@ export default {
       }
       if (path === '/api/discord/whoami') {
         if (method === 'GET') return oauthWhoami({ request, env } as any)
+        return methodNotAllowed()
+      }
+      if (path === '/api/discord/unlink') {
+        if (method === 'POST') return discordUnlink({ request, env } as any)
         return methodNotAllowed()
       }
 

@@ -11,7 +11,7 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
   if (!token) return Response.json({ error: 'token required' }, { status: 400 })
 
   const order = await env.DB.prepare(
-    `SELECT o.id, o.short_id, o.status, o.created_at, o.license_status, o.discord_member_id, o.discord_verified_at,
+    `SELECT o.id, o.short_id, o.status, o.created_at, o.license_status, o.discord, o.discord_member_id, o.discord_verified_at,
             p.name as product_name, pl.label as plan_label
      FROM orders o
      JOIN products p ON o.product_id = p.id
@@ -68,6 +68,16 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
     }
   }
 
+  // Discord link state for the customer-facing unlink/relink flow.
+  // can_unlink: the OAuth session matches the bound Discord AND no license
+  // has been fulfilled yet — after fulfillment the link locks so issued
+  // licenses can never transfer to a different Discord account.
+  const discordLinked = !!(order.discord_member_id && order.discord_verified_at)
+  const hasFulfilled = !!items?.some((i: any) => i.fulfillment_status === 'fulfilled')
+    || ['fulfilled', 'partial'].includes(String(order.license_status || ''))
+  const sessionOwnsLink = !!(session && discordLinked && session.id === String(order.discord_member_id))
+  const canUnlink = sessionOwnsLink && !hasFulfilled
+
   return Response.json({
     id: order.id,
     order_number: order.short_id || order.id,
@@ -78,6 +88,10 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
     items: items?.map(i => ({ product: i.product, plan: i.plan, quantity: i.quantity })),
     licenses, // null unless the verified Discord session matches
     discord_verified: authorized,
+    discord_linked: discordLinked,
+    discord_linked_name: sessionOwnsLink ? (order.discord || null) : null,
+    can_unlink: canUnlink,
+    discord_link_locked: discordLinked && hasFulfilled,
     created_at: order.created_at,
   })
 }

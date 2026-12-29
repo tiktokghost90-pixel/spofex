@@ -1,5 +1,5 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, botChannelPermissions } from './discord/lib'
+import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, botChannelPermissions, postAudit } from './discord/lib'
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled, cancelPaidOrder } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
 import { retryBackendRevoke, processBackendRevokes } from './license/revoke'
@@ -304,7 +304,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         if (!id) return json({ error: 'id required' }, 400)
         const f = await fulfillOrder(env, id)
         await markOrderMessageLicense(env, id, f.licenseStatus || 'failed')
-        return json({ success: f.ok, license_status: f.licenseStatus, fulfilled: f.fulfilled, failed: f.failed, errors: f.errors || (f.error ? [f.error] : []) })
+        return json({ success: f.ok, license_status: f.licenseStatus, fulfilled: f.fulfilled, failed: f.failed, errors: f.errors || (f.error ? [f.error] : []), grants_error: f.grantsError || null, warning: f.grantsError ? 'Licenses delivered but D1 grant mirror is inconsistent — retry fulfillment to resync.' : undefined })
       }
 
       // Retry Discord DM delivery for a fulfilled order
@@ -345,6 +345,10 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           `UPDATE codes SET status = 'available', order_id = NULL, sold_at = NULL WHERE order_id = ?`
         ).bind(id).run()
         const revoke = await processBackendRevokes(env, id)
+        await postAudit(env, {
+          action: 'Order refunded (admin panel)', actor: 'Admin panel', result: 'ok',
+          fields: { Order: id, BackendRevoke: revoke.revokeStatus || 'n/a', RevokeError: revoke.revokeError || null },
+        })
         return json({
           success: true,
           revoke_status: revoke.revokeStatus,
@@ -361,6 +365,10 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       if (status === 'cancelled' && order.status === 'paid') {
         const r = await cancelPaidOrder(env, id, { id: 'admin-panel', name: 'Admin panel' })
         if (!r.ok) return json({ error: r.error || 'Failed' }, 400)
+        await postAudit(env, {
+          action: 'Paid order cancelled (admin panel)', actor: 'Admin panel', result: 'ok',
+          fields: { Order: id, BackendRevoke: r.revokeStatus || 'n/a', RevokeError: r.revokeError || null },
+        })
         return json({ success: true, revoke_status: r.revokeStatus, revoke_error: r.revokeError || null })
       }
 
@@ -371,6 +379,12 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         : await updateOrderStatus(env, id, status as 'paid' | 'cancelled', origin)
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
       if (status === 'paid') await markOrderMessageVerified(env, id)
+      await postAudit(env, {
+        action: `Order ${status === 'paid' ? 'approved' : status + 'd'} (admin panel)`,
+        actor: 'Admin panel',
+        result: result.already ? `already ${result.status}` : 'ok',
+        fields: { Order: id, NewStatus: status },
+      })
       return json({ success: true })
     }
 
@@ -429,15 +443,26 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       const body: any = await request.json()
       const { id, grant_action } = body
       if (!id) return json({ error: 'id required' }, 400)
+      const gInfo: any = await env.DB.prepare('SELECT member_id, product_name, plan_label, disabled FROM grants WHERE id = ?').bind(Number(id)).first()
       if (grant_action === 'toggle') {
         const grant = await env.DB.prepare('SELECT disabled FROM grants WHERE id = ?').bind(Number(id)).first<any>()
         if (!grant) return json({ error: 'Grant not found' }, 404)
         const result = await setGrantDisabled(env, Number(id), !grant.disabled)
         if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
+        await postAudit(env, {
+          action: grant.disabled ? 'Grant reactivated (admin panel)' : 'Grant deactivated (admin panel)',
+          actor: 'Admin panel', result: 'ok',
+          fields: { Grant: `#${id}`, Customer: gInfo?.member_id, Product: gInfo?.product_name, Plan: gInfo?.plan_label },
+        })
         return json({ success: true })
       }
       const result = await revokeGrant(env, Number(id), { id: 'admin-panel', name: 'Admin panel' })
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
+      await postAudit(env, {
+        action: 'Grant revoked (admin panel)',
+        actor: 'Admin panel', result: 'ok',
+        fields: { Grant: `#${id}`, Customer: gInfo?.member_id, Product: gInfo?.product_name, Plan: gInfo?.plan_label },
+      })
       return json({ success: true })
     }
 
@@ -452,6 +477,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         ticket_category: !!settings.discord_ticket_category_id,
         subscription_role: !!settings.discord_subscription_role_id,
         license_center_channel: !!settings.license_center_channel_id,
+        audit_channel: !!settings.discord_audit_channel_id,
         bot_token: !!(env as any).DISCORD_BOT_TOKEN,
         public_key: !!(env as any).DISCORD_PUBLIC_KEY,
         application_id: !!(env as any).DISCORD_APPLICATION_ID,

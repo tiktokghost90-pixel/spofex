@@ -20,6 +20,38 @@ export const discordFetch = async (env: Env, path: string, init?: RequestInit) =
   return res.status === 204 ? null : res.json()
 }
 
+// ---------- Audit log ----------
+// Posts admin/security events to the dedicated audit channel
+// (settings.discord_audit_channel_id). Best-effort: never throws, never
+// includes secrets or full license keys — callers pass safe fields only.
+export const postAudit = async (env: Env, entry: {
+  action: string
+  actor?: string | null
+  actorId?: string | null
+  result?: string
+  fields?: Record<string, string | number | null | undefined>
+}) => {
+  try {
+    const channelId = (await getSetting(env, 'discord_audit_channel_id')).trim()
+    if (!channelId) return
+    const lines = [`**${entry.action}**`]
+    if (entry.actor) lines.push(`Actor: ${entry.actor}${entry.actorId ? ` (<@${entry.actorId}>)` : ''}`)
+    if (entry.result) lines.push(`Result: ${entry.result}`)
+    for (const [k, v] of Object.entries(entry.fields || {})) {
+      if (v !== null && v !== undefined && String(v) !== '') lines.push(`${k}: ${v}`)
+    }
+    await discordFetch(env, `/channels/${channelId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        content: lines.join('\n').slice(0, 1900),
+        allowed_mentions: { parse: [] },
+      }),
+    })
+  } catch (e) {
+    console.error('audit post failed:', e)
+  }
+}
+
 // ---------- Settings helpers ----------
 
 export const getSetting = async (env: Env, key: string): Promise<string> => {

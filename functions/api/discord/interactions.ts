@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, botChannelPermissions } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, botChannelPermissions, postAudit } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard, timeLeftBreakdown } from './licensecard'
@@ -231,21 +231,31 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         } else {
           const [, idStr, pageStr] = customId.split(':')
           page = parseInt(pageStr, 10) || 0
+          const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
+          const grantInfo: any = await env.DB.prepare('SELECT member_id, product_name, plan_label, disabled FROM grants WHERE id = ?').bind(Number(idStr)).first()
           if (customId.startsWith('grant_toggle:')) {
-            const grant: any = await env.DB.prepare('SELECT disabled FROM grants WHERE id = ?').bind(Number(idStr)).first()
-            if (!grant) { await safeFollowup(env, app, token, '⚠️ Grant not found'); return }
-            const toggleResult = await setGrantDisabled(env, Number(idStr), !grant.disabled)
+            if (!grantInfo) { await safeFollowup(env, app, token, '⚠️ Grant not found'); return }
+            const toggleResult = await setGrantDisabled(env, Number(idStr), !grantInfo.disabled)
             if (!toggleResult.ok) {
               await safeFollowup(env, app, token, `⚠️ ${toggleResult.error || 'Toggle failed'}`)
               return
             }
+            await postAudit(env, {
+              action: grantInfo.disabled ? 'Grant reactivated' : 'Grant deactivated',
+              actor: actor.name, actorId: userId, result: 'ok',
+              fields: { Grant: `#${idStr}`, Customer: grantInfo.member_id, Product: grantInfo.product_name, Plan: grantInfo.plan_label },
+            })
           } else {
-            const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
             const revokeResult = await revokeGrant(env, Number(idStr), actor)
             if (!revokeResult.ok) {
               await safeFollowup(env, app, token, `⚠️ ${revokeResult.error || 'Revoke failed'}`)
               return
             }
+            await postAudit(env, {
+              action: 'Grant revoked',
+              actor: actor.name, actorId: userId, result: 'ok',
+              fields: { Grant: `#${idStr}`, Customer: grantInfo?.member_id, Product: grantInfo?.product_name, Plan: grantInfo?.plan_label },
+            })
           }
         }
         const view = await buildGrantsView(env, page)
@@ -330,6 +340,17 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         // Step 2: license fulfillment
         const fresh: any = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first()
         const f = await fulfillOrder(env, orderId, actor)
+        await postAudit(env, {
+          action: 'License fulfillment (ticket)',
+          actor: actor.name, actorId: userId,
+          result: f.ok ? `ok (${f.licenseStatus})` : `failed: ${(f.errors || [f.error]).filter(Boolean).join('; ') || 'unknown'}`,
+          fields: {
+            Order: fresh?.short_id || orderId,
+            Customer: fresh?.discord || fresh?.discord_member_id,
+            Fulfilled: f.fulfilled, Failed: f.failed,
+            Grants: f.grantsError ? `warning: ${f.grantsError}` : 'synced',
+          },
+        })
         if (!f.ok && !f.fulfilled) {
           await editOriginal(env, app, token, {
             content: `⚠️ **Payment confirmed** for **${fresh?.short_id || orderId}**, but license fulfillment failed:\n\`\`\`\n${(f.errors || [f.error]).join('\n')}\n\`\`\`\nUse **Confirm License** on the order message to retry.`,
@@ -340,7 +361,7 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
 
         await markOrderMessageLicense(env, orderId, f.licenseStatus || 'failed')
         const summary = f.licenseStatus === 'fulfilled'
-          ? `✅ **License delivered** — order **${fresh?.short_id || orderId}**. Key sent to the customer via DM${f.failed ? ` (${f.failed} item(s) still pending)` : ''}.`
+          ? `✅ **License delivered** — order **${fresh?.short_id || orderId}**. Key sent to the customer via DM${f.failed ? ` (${f.failed} item(s) still pending)` : ''}.${f.grantsError ? `\n⚠️ Grant mirror warning: ${f.grantsError} — retry to resync.` : ''}`
           : `⚠️ **Partially delivered** — order **${fresh?.short_id || orderId}**: ${f.fulfilled} item(s) done, ${f.failed} failed.\n\`\`\`\n${(f.errors || []).join('\n')}\n\`\`\``
         await editOriginal(env, app, token, {
           content: summary,
@@ -379,9 +400,20 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
         const f = await fulfillOrder(env, orderId, actor)
         await markOrderMessageLicense(env, orderId, f.licenseStatus || 'failed')
+        await postAudit(env, {
+          action: 'License fulfillment',
+          actor: actor.name, actorId: userId,
+          result: f.ok ? `ok (${f.licenseStatus})` : `failed: ${(f.errors || [f.error]).filter(Boolean).join('; ') || 'unknown'}`,
+          fields: {
+            Order: order.short_id || orderId,
+            Customer: order.discord || order.discord_member_id,
+            Fulfilled: f.fulfilled, Failed: f.failed,
+            Grants: f.grantsError ? `warning: ${f.grantsError}` : 'synced',
+          },
+        })
 
         if (f.ok) {
-          await safeEditOriginal(env, app, token, `✅ **License delivered** for order **${order.short_id || orderId}** — key sent to the customer via Discord DM.`)
+          await safeEditOriginal(env, app, token, `✅ **License delivered** for order **${order.short_id || orderId}** — key sent to the customer via Discord DM.${f.grantsError ? `\n⚠️ Grant mirror warning: ${f.grantsError} — retry Confirm License to resync.` : ''}`)
         } else {
           await safeEditOriginal(env, app, token,
             `⚠️ Fulfillment ${f.licenseStatus === 'partial' ? 'partially completed' : 'failed'} for **${order.short_id || orderId}**:\n\`\`\`\n${(f.errors || [f.error]).filter(Boolean).join('\n')}\n\`\`\`\nThe button stays available — safe to retry.`)
@@ -405,7 +437,14 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
           await safeFollowup(env, app, token, '⛔ You need the admin role to do that.')
           return
         }
+        const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
         const r = await retryDelivery(env, orderId)
+        await postAudit(env, {
+          action: 'License DM resent',
+          actor: actor.name, actorId: userId,
+          result: r.ok ? 'ok' : `failed: ${r.error || 'unknown'}`,
+          fields: { Order: orderId },
+        })
         if (r.ok) {
           await safeEditOriginal(env, app, token, `📨 License DM re-sent to the customer.`)
         } else {
@@ -484,6 +523,16 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
           await safeEditOriginal(env, app, token, `ℹ️ Order was already **${result.status}** — nothing changed.`)
           return
         }
+        await postAudit(env, {
+          action: 'Order cancelled',
+          actor: actor.name, actorId: userId,
+          result: 'ok',
+          fields: {
+            Order: orderId,
+            BackendRevoke: result.revokeStatus || 'n/a',
+            RevokeError: result.revokeError || null,
+          },
+        })
         const revokeNote = result.revokeStatus && result.revokeStatus !== 'none' && result.revokeStatus !== 'succeeded'
           ? `\n⚠️ Backend revocation: **${result.revokeStatus}**${result.revokeError ? ` — ${result.revokeError}` : ''} — retry from the admin panel.`
           : ''
@@ -601,6 +650,21 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
           }
         }
 
+        await postAudit(env, {
+          action: 'Access removed (/removeaccess)',
+          actor: actor.name, actorId: userId,
+          result: result?.revoked ? 'ok'
+            : result?.ok === false ? `failed: ${result.error || 'unknown'}`
+            : result?.ok && result?.skipped ? 'fallback: no license mapping'
+            : typeof result?.count === 'number' ? (result.ok ? `ok (${result.count} grant(s))` : `failed: ${result.backend?.error || 'unknown'}`)
+            : 'unexpected result',
+          fields: {
+            Customer: memberId, Product: productName,
+            Subscription: subId || '(resolved)',
+            TypeName: result?.typeName || null,
+          },
+        })
+
         if (result?.revoked) {
           const extra = result.grantsRevoked
             ? `\nAlso removed **${result.grantsRevoked}** D1 grant record(s).`
@@ -683,6 +747,21 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
       const result = status === 'paid'
         ? await acceptOrderWithGrant(env, orderId, origin, { actor })
         : await updateOrderStatus(env, orderId, status, origin, { actor })
+
+      const audOrder: any = await env.DB.prepare(
+        `SELECT o.short_id, o.discord_member_id, o.discord, p.name AS product_name, pl.label AS plan_label
+         FROM orders o JOIN products p ON o.product_id = p.id JOIN plans pl ON o.plan_id = pl.id WHERE o.id = ?`
+      ).bind(orderId).first().catch(() => null)
+      await postAudit(env, {
+        action: action === 'accept' ? 'Order payment approved' : 'Order rejected',
+        actor: actor.name, actorId: userId,
+        result: !result.ok ? `failed: ${result.error || 'unknown'}` : result.already ? `already ${result.status}` : 'ok',
+        fields: {
+          Order: audOrder?.short_id || orderId,
+          Customer: audOrder?.discord || audOrder?.discord_member_id,
+          Product: audOrder?.product_name, Plan: audOrder?.plan_label,
+        },
+      })
 
       if (!result.ok) {
         await safeEditOriginal(env, app, token, `⚠️ ${result.error || 'Failed'}`)
@@ -818,6 +897,7 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
     const finish = async () => {
       const role = await assignSubscriptionRole(env, memberId)
       const lines = [role.ok ? baseMsg : `⚠️ ${baseMsg}\nRole assignment failed: ${role.error}`]
+      let licSummary = 'pending'
 
       // License backend grant — same purchase pipeline as orders. The D1
       // grant row tracks license_status/externalId so retries dedupe.
@@ -834,24 +914,42 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
             productId: (result as any).productId ?? null,
           })
           if (lic.skipped) {
+            licSummary = 'skipped: license backend not configured'
             lines.push(`⚠️ License backend not configured — Discord access granted, no license key issued.`)
           } else if (lic.already) {
+            licSummary = `already processed (${lic.licenseStatus})`
             lines.push(`License: ${lic.ok ? '✅ already processed' : `⚠️ previous attempt ${lic.licenseStatus}`} (${lic.externalId})`)
           } else if (lic.ok) {
+            licSummary = `granted (${lic.duplicate ? 'existing key replay deduped' : lic.key ? 'new key' : 'existing key'})`
             const keyNote = lic.key ? 'new key issued' : lic.duplicate ? 'existing key (replay deduped)' : 'existing key reused'
             lines.push(`License: ✅ granted — ${keyNote}`)
             if (lic.dmOk) lines.push(`DM: ✅ sent to <@${memberId}>`)
             else lines.push(`DM: ⚠️ failed (${lic.dmError || 'unknown'}) — user may have DMs closed; grant is unaffected`)
           } else {
+            licSummary = `failed: ${lic.error}`
             lines.push(`License: ❌ failed — ${lic.error}`)
           }
         } catch (e) {
+          licSummary = `error: ${e instanceof Error ? e.message : e}`
           console.error('giveaccess license step failed:', e)
           lines.push(`License: ❌ unexpected error — ${e instanceof Error ? e.message : e}`)
         }
       } else {
+        licSummary = 'skipped: grant row id unavailable'
         lines.push('⚠️ License step skipped — grant row id unavailable')
       }
+
+      await postAudit(env, {
+        action: result.extended ? 'Access extended (/giveaccess)' : 'Access granted (/giveaccess)',
+        actor: actorName, actorId: userId,
+        result: role.ok ? 'ok' : `role failed: ${role.error}`,
+        fields: {
+          Customer: memberId, CustomerName: memberName,
+          Product: result.productName, Plan: result.planLabel,
+          Expires: `<t:${result.expiresAt}:F>`,
+          License: licSummary,
+        },
+      })
 
       try {
         await editOriginal(env, app, token, { content: lines.join('\n') })
@@ -1295,6 +1393,17 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
       await env.DB.prepare(
         'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
       ).bind('launcher_release', JSON.stringify(release)).run()
+
+      const actorName = interaction.member?.user?.username || interaction.member?.user?.global_name || userId
+      await postAudit(env, {
+        action: 'Launcher release published (/setupdate — legacy manifest)',
+        actor: actorName, actorId: userId, result: 'ok',
+        fields: {
+          Version: version, Required: required ? 'yes' : 'no',
+          File: filename, SHA256: sha256 ? `${sha256.slice(0, 16)}…` : null,
+          Channel: `<#${release.card_channel_id}>`,
+        },
+      })
 
       await safeEditOriginal(env, app, token,
         `✅ **Release published** — SpoFex Launcher **v${version}**\n` +

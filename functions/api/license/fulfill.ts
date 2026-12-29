@@ -133,11 +133,17 @@ export const syncRoleFromBackend = async (env: Env, discordId: string): Promise<
 // admin Grants page stay consistent. Called once per order after
 // fulfillment with the live customer record — expires_at comes from the
 // backend, never guessed.
+//
+// Matching order: the persisted backend_subscription_id is authoritative;
+// normalized typeName equality and containment are fallbacks for rows
+// fulfilled before the id was stored. A fulfilled item whose subscription
+// cannot be matched is reported — never silently skipped.
 const mirrorGrantsFromBackend = async (env: Env, order: any) => {
+  const unmatched: string[] = []
   try {
     const { customer } = await getCustomer(env, String(order.discord_member_id))
     const subs: any[] = Array.isArray(customer?.subscriptions) ? customer.subscriptions : []
-    if (!subs.length) return
+    if (!subs.length) return { ok: false, error: 'Backend customer has no subscriptions to mirror', unmatched }
 
     const items = (await env.DB.prepare(
       'SELECT * FROM order_items WHERE order_id = ? AND fulfillment_status = \'fulfilled\''
@@ -145,15 +151,26 @@ const mirrorGrantsFromBackend = async (env: Env, order: any) => {
 
     const s = await getDiscordSettings(env)
     for (const item of items) {
-      // Match the backend subscription to this item by plan/type name
       const label = norm(String(item.plan_label || ''))
-      const sub = subs.find((x: any) => norm(String(x?.typeName || '')) === label)
-        || subs.find((x: any) => label && norm(String(x?.typeName || '')).includes(label))
+      const sub =
+        // 1. Exact backend subscription id stored at fulfillment time.
+        (item.backend_subscription_id
+          ? subs.find((x: any) => String(x?.id || '') === String(item.backend_subscription_id))
+          : null) ||
+        // 2. Normalized typeName equality, then containment in EITHER
+        //    direction (covers catalog types, custom typeNames truncated
+        //    at 80 chars, and plan labels longer than the type name).
+        subs.find((x: any) => norm(String(x?.typeName || '')) === label && label) ||
+        subs.find((x: any) => {
+          const t = norm(String(x?.typeName || ''))
+          return t && label && (t.includes(label) || label.includes(t))
+        }) || null
+      if (!sub) { unmatched.push(`${item.product_name || item.product_id} — ${item.plan_label || item.plan_id}`); continue }
       const lifetime = !!sub?.lifetime
       const expiresAt = lifetime ? LIFETIME_EXPIRY
         : sub?.expiresAt ? Math.floor(new Date(sub.expiresAt).getTime() / 1000)
         : null
-      if (expiresAt == null) continue // unknown expiry — don't fabricate
+      if (expiresAt == null) { unmatched.push(`${item.plan_label || item.plan_id} (no expiry)`); continue }
 
       const existing: any = await env.DB.prepare(
         `SELECT * FROM grants WHERE member_id = ? AND order_id = ? AND plan_label = ? AND revoked = 0 ORDER BY expires_at DESC LIMIT 1`
@@ -173,8 +190,10 @@ const mirrorGrantsFromBackend = async (env: Env, order: any) => {
         ).run()
       }
     }
+    return { ok: unmatched.length === 0, unmatched }
   } catch (e) {
     console.error('grant mirror failed:', e)
+    return { ok: false, error: e instanceof Error ? e.message : String(e), unmatched }
   }
 }
 
@@ -264,9 +283,18 @@ export const fulfillOrder = async (env: Env, orderId: string, actor?: { id?: str
     await deliverOrderDM(env, order, { onlyPending: true })
   }
 
-  // Mirror fulfilled subscriptions into grants (real backend expiries)
+  // Mirror fulfilled subscriptions into grants (real backend expiries).
+  // A mirror failure means D1 grants and the backend disagree — report it
+  // instead of claiming a clean success; the Confirm License retry re-runs
+  // the (idempotent) mirror.
+  let grantsError: string | null = null
   if (fulfilledCount > 0) {
-    await mirrorGrantsFromBackend(env, order)
+    const mirror = await mirrorGrantsFromBackend(env, order)
+    if (!mirror.ok) {
+      grantsError = mirror.error
+        || `Grant mirror incomplete — unmatched: ${(mirror.unmatched || []).join('; ') || 'unknown'}`
+      console.error(`grant mirror incomplete for order ${orderId}:`, grantsError)
+    }
   }
 
   // Role sync from backend truth (best effort — never fails fulfillment)
@@ -279,6 +307,7 @@ export const fulfillOrder = async (env: Env, orderId: string, actor?: { id?: str
     failed: failed.length,
     errors: failed.map(f => f.error).filter(Boolean),
     results,
+    grantsError,
   }
 }
 
@@ -464,7 +493,6 @@ export const deliverOrderDM = async (env: Env, order: any, opts?: { onlyPending?
     lines.push(`• **${i.product_name} — ${i.plan_label}**${detail}`, `  \`${key}\``)
   }
   lines.push('', 'Activate it in the launcher with your license key or Discord account. Keep this key private.')
-  lines.push(`Track your order: ${order.order_token ? '#order/' + order.order_token : ''}`)
 
   const dm = await sendLicenseDM(env, String(order.discord_member_id), lines)
   const status = dm.ok ? 'sent' : 'failed'

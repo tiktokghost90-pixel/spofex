@@ -97,6 +97,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       discord_ticket_category_id: formData.get('discord_ticket_category_id') as string,
       discord_subscription_role_id: formData.get('discord_subscription_role_id') as string,
       license_center_channel_id: formData.get('license_center_channel_id') as string,
+      discord_audit_channel_id: formData.get('discord_audit_channel_id') as string,
       require_server_member: formData.get('require_server_member') ? '1' : '0',
       auto_create_ticket: formData.get('auto_create_ticket') ? '1' : '0',
       auto_grant_role: formData.get('auto_grant_role') ? '1' : '0',
@@ -660,6 +661,11 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <label className="block mb-2 text-sm font-medium">License Center Channel ID</label>
                 <input name="license_center_channel_id" className="field" placeholder="Channel where the License Center panel is posted" defaultValue={settings.license_center_channel_id || ''} />
                 <p className="text-xs muted mt-1">Paste the channel ID (right-click channel → Copy Channel ID). Separate from the Orders Channel and the release channel.</p>
+              </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">Audit Log Channel ID</label>
+                <input name="discord_audit_channel_id" className="field" placeholder="Private channel for admin action logs" defaultValue={settings.discord_audit_channel_id || ''} />
+                <p className="text-xs muted mt-1">Admin actions (approvals, grants, revocations, releases) are posted here. Leave empty to disable. License keys are never sent.</p>
               </div>
               <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
                 <input type="checkbox" name="require_server_member" defaultChecked={settings.require_server_member === '1' || settings.require_server_member === 'true'} className="w-4 h-4" />
