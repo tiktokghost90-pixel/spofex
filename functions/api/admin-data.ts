@@ -456,6 +456,47 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       return json({ error: 'Unknown action' }, 400)
     }
 
+    // ---------- LICENSE CENTER PANEL ----------
+    // Posts (or updates) the persistent "My License" panel in the orders
+    // channel. Panel message id is stored in settings so re-posting edits
+    // the same message instead of spamming the channel.
+    if (action === 'license_panel' && method === 'POST') {
+      const cfg = await getDiscordSettings(env)
+      if (!cfg.ordersChannelId) return json({ error: 'Discord orders channel not configured' }, 400)
+
+      const rows = await env.DB.prepare(
+        `SELECT key, value FROM settings WHERE key IN ('license_panel_message_id','license_panel_channel_id')`
+      ).all<any>()
+      const saved: any = {}
+      for (const r of rows.results) saved[r.key] = r.value
+
+      const payload = {
+        content: '## 🔑 SPOFEX License Center\nClick **My License** to view your key and subscriptions — the reply is visible only to you.',
+        components: [{
+          type: 1,
+          components: [{ type: 2, style: 1, label: 'My License', custom_id: 'my_license', emoji: { name: '🔑' } }],
+        }],
+        allowed_mentions: { parse: [] },
+      }
+
+      if (saved.license_panel_message_id && saved.license_panel_channel_id === cfg.ordersChannelId) {
+        await discordFetch(env, `/channels/${cfg.ordersChannelId}/messages/${saved.license_panel_message_id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        })
+        return json({ success: true, updated: true })
+      }
+
+      const msg: any = await discordFetch(env, `/channels/${cfg.ordersChannelId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+      for (const [k, v] of Object.entries({ license_panel_message_id: msg?.id, license_panel_channel_id: cfg.ordersChannelId })) {
+        if (v) await env.DB.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())').bind(k, String(v)).run()
+      }
+      return json({ success: true, message_id: msg?.id })
+    }
+
     return json({ error: 'Not found' }, 404)
   } catch (error) {
     console.error('Admin API error:', error)

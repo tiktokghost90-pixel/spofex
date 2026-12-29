@@ -452,7 +452,28 @@ export const REMOVEACCESS_COMMAND = {
   ],
 }
 
-export const ALL_COMMANDS = [GIVEACCESS_COMMAND, GRANTS_COMMAND, CHECKACCESS_COMMAND, REMOVEACCESS_COMMAND]
+export const KEY_COMMAND = {
+  type: 1,
+  name: 'key',
+  description: 'Show your license key (private, owner only)',
+}
+
+export const STATUS_COMMAND = {
+  type: 1,
+  name: 'status',
+  description: 'Show your license and subscription status (private)',
+}
+
+export const LOOKUP_COMMAND = {
+  type: 1,
+  name: 'lookup',
+  description: 'Look up a member\'s license status (admin only — never shows keys)',
+  options: [
+    { type: 6, name: 'user', description: 'The server member', required: true },
+  ],
+}
+
+export const ALL_COMMANDS = [GIVEACCESS_COMMAND, GRANTS_COMMAND, CHECKACCESS_COMMAND, REMOVEACCESS_COMMAND, KEY_COMMAND, STATUS_COMMAND, LOOKUP_COMMAND]
 
 let registered = false
 

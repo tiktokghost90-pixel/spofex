@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction,
   type Product,
 } from './data/store'
@@ -633,6 +633,14 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <input type="checkbox" name="auto_create_ticket" defaultChecked={settings.auto_create_ticket === '1' || settings.auto_create_ticket === 'true'} className="w-4 h-4" />
                 <span className="text-sm">Auto-create ticket on approval</span>
               </label>
+              <div className="md:col-span-2">
+                <button type="button" className="btn btn-outline py-2 px-4 text-sm" onClick={async () => {
+                  try {
+                    const res = await adminPostLicensePanel()
+                    setMsg(res?.success ? 'License Center panel posted/updated in the orders channel' : 'Failed: ' + (res?.error || 'unknown'))
+                  } catch (e: any) { setMsg('Failed: ' + e.message) }
+                }}>Post / update License Center panel</button>
+              </div>
               <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
                 <input type="checkbox" name="auto_grant_role" defaultChecked={settings.auto_grant_role === '1' || settings.auto_grant_role === 'true'} className="w-4 h-4" />
                 <span className="text-sm">Auto-grant plan role on order accept (verified members)</span>

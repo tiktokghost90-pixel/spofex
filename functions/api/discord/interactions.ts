@@ -2,6 +2,7 @@ import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery } from '../license/fulfill'
+import { buildLicenseCard } from './licensecard'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -95,6 +96,11 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
   const token = interaction.token
   const channelId = interaction.channel_id
   const app = whAppId(interaction, env)
+
+  // License Center panel button — ephemeral card for the clicking user only
+  if (customId === 'my_license') {
+    return handleMyLicense(env, interaction, true)
+  }
 
   // "Close ticket" on a ticket message → ephemeral confirm prompt
   if (customId === 'ticket_close') {
@@ -801,6 +807,41 @@ const handleGrants = async (env: Env, interaction: any) => {
   }
 }
 
+// /key, /status, my_license button — the requesting user's own license card.
+// Always ephemeral; discordId comes from the verified interaction, never input.
+const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean) => {
+  const userId = interaction.member?.user?.id || interaction.user?.id
+  if (!userId) return reply('Could not identify your Discord account.')
+  try {
+    const card = await buildLicenseCard(env, userId, { includeKey })
+    return json({ type: 4, data: { content: card.content.slice(0, 2000), flags: 64 } })
+  } catch (e) {
+    console.error('license card failed:', e)
+    return reply('⚠️ Could not load your license right now — try again later.')
+  }
+}
+
+// /lookup — admin-only view of ANOTHER member's license. Never includes
+// plaintext: admins see status + key preview only.
+const handleLookup = async (env: Env, interaction: any) => {
+  const guildId = interaction.guild_id
+  const userId = interaction.member?.user?.id
+  try {
+    if (!guildId || !userId) return reply('This can only be used inside the server.')
+    if (!(await isAdmin(env, guildId, userId))) {
+      return reply('⛔ You need the admin role to do that.')
+    }
+    const userOpt = (interaction.data?.options || []).find((o: any) => o.name === 'user')
+    const memberId = userOpt?.user?.id || userOpt?.value
+    if (!memberId) return reply('Missing user.')
+    const card = await buildLicenseCard(env, memberId, { includeKey: false, label: `Lookup: <@${memberId}>` })
+    return json({ type: 4, data: { content: card.content.slice(0, 2000), flags: 64 } })
+  } catch (e) {
+    console.error('/lookup failed:', e)
+    return reply('Something went wrong.')
+  }
+}
+
 export async function onRequestPost({ request, env, ctx }: { request: Request; env: Env; ctx?: ExecutionContext }) {
   const signature = request.headers.get('x-signature-ed25519') || ''
   const timestamp = request.headers.get('x-signature-timestamp') || ''
@@ -840,6 +881,9 @@ export async function onRequestPost({ request, env, ctx }: { request: Request; e
       else if (name === 'grants') res = await handleGrants(env, interaction)
       else if (name === 'checkaccess') res = await handleCheckAccess(env, interaction)
       else if (name === 'removeaccess') res = await handleRemoveAccess(env, interaction)
+      else if (name === 'key') res = await handleMyLicense(env, interaction, true)
+      else if (name === 'status') res = await handleMyLicense(env, interaction, false)
+      else if (name === 'lookup') res = await handleLookup(env, interaction)
       else res = reply('Unknown command.')
     // MESSAGE_COMPONENT (buttons)
     } else if (interaction.type === 3) {

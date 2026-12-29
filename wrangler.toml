@@ -2,6 +2,11 @@ name = "spofex"
 compatibility_date = "2026-12-01"
 main = "src/worker.ts"
 
+# Non-secret vars. NOTE: wrangler deploy replaces remote dashboard vars —
+# anything set only in the dashboard must be mirrored here or it is lost.
+[vars]
+API_BASE = "https://api.spofex.shop"
+
 [assets]
 directory = "./dist"
 binding = "ASSETS"

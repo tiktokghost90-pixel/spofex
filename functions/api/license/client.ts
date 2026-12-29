@@ -141,6 +141,14 @@ export const revealKey = async (env: Env, keyOrId: string) => {
   return { status: res.status, ok: res.ok, json: res.json, raw: res.raw }
 }
 
+// Full serialized key info (hwidBound, frozen, subscriptions, ...).
+// json.key is the serializeKey document — never contains plaintext
+// unless the backend stored a legacy plaintext `key` field.
+export const getKeyStatus = async (env: Env, keyOrId: string) => {
+  const res = await botFetch(env, `/bot/keys/${encodeURIComponent(keyOrId)}/status`)
+  return { status: res.status, ok: res.ok, json: res.json, raw: res.raw }
+}
+
 // ---------- License key encryption at rest (AES-GCM, server-side only) ----------
 const b64 = (buf: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(buf as ArrayBuffer)))
 const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0))

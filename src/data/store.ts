@@ -156,6 +156,8 @@ export const adminResendDM = (id: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, resend_dm: true }) })
 export const adminRetryRevoke = (id: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, retry_revoke: true }) })
+export const adminPostLicensePanel = () =>
+  adminApi('license_panel', { method: 'POST', body: '{}' })
 export const adminSettings = () => adminApi('settings')
 export const adminSaveSettings = (settings: any) =>
   adminApi('settings', { method: 'POST', body: JSON.stringify({ settings }) })
