@@ -3,6 +3,7 @@ import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, create
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled, cancelPaidOrder } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
 import { retryBackendRevoke, processBackendRevokes } from './license/revoke'
+import { backendProductCatalog, isSupportedLicenseProduct, licenseConfigured } from './license/client'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -44,6 +45,7 @@ async function mapProducts(env: Env, admin = false) {
       name: p.name,
       about: p.description ?? p.about ?? '',
       image: p.image_url ?? p.image ?? '',
+      license_product: p.license_product || null,
       visible: p.visible,
       sort_order: p.sort_order ?? 0,
       plans: mappedPlans,
@@ -65,14 +67,25 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     }
     if (action === 'products' && method === 'POST') {
       const body: any = await request.json()
-      const { action: op, id, name, about, image } = body
+      const { action: op, id, name, about, image, license_product } = body
+
+      // Launcher license assignment — validated against the live backend
+      // catalog when reachable; empty clears the assignment.
+      let licenseProduct: string | null = null
+      if (license_product != null && String(license_product).trim() !== '') {
+        const v = String(license_product).trim().toLowerCase()
+        if (!(await isSupportedLicenseProduct(env, v))) {
+          return json({ error: `Invalid Launcher license "${license_product}" — must be a product supported by the license backend` }, 400)
+        }
+        licenseProduct = v
+      }
 
       if (op === 'create') {
         if (!id || !name) return json({ error: 'id and name required' }, 400)
         const maxOrder = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM products').first<any>()
         await env.DB.prepare(
-          'INSERT INTO products (id, name, description, image_url, sort_order) VALUES (?, ?, ?, ?, ?)'
-        ).bind(id, name, about || '', image || '', maxOrder?.next || 1).run()
+          'INSERT INTO products (id, name, description, image_url, sort_order, license_product) VALUES (?, ?, ?, ?, ?, ?)'
+        ).bind(id, name, about || '', image || '', maxOrder?.next || 1, licenseProduct).run()
         const defaults = [
           ['1 Week', 1], ['2 Weeks', 2], ['1 Month', 4], ['Lifetime', 999],
         ]
@@ -86,11 +99,16 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       }
       if (op === 'update') {
         const { sort_order } = body
+        // license_product present in the payload → apply validated value
+        // (null clears); absent → leave the existing assignment untouched.
+        const hasLicenseField = Object.prototype.hasOwnProperty.call(body, 'license_product')
         await env.DB.prepare(
           `UPDATE products SET name = ?, description = ?, image_url = ?, updated_at = unixepoch(),
            sort_order = COALESCE(?, sort_order)
+           ${hasLicenseField ? ', license_product = ?' : ''}
            WHERE id = ?`
-        ).bind(name, about || '', image || '', sort_order != null ? Math.floor(Number(sort_order)) : null, id).run()
+        ).bind(name, about || '', image || '', sort_order != null ? Math.floor(Number(sort_order)) : null,
+          ...(hasLicenseField ? [licenseProduct] : []), id).run()
         return json({ success: true })
       }
       if (op === 'restore') {
@@ -118,6 +136,21 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         return json({ success: true, hidden: true })
       }
       return json({ error: 'Unknown action' }, 400)
+    }
+
+    // ---------- LICENSE PRODUCT CATALOG ----------
+    // License products/entitlements the Launcher backend actually supports,
+    // discovered live from GET /bot/types (distinct `product` values).
+    if (action === 'license_catalog' && method === 'GET') {
+      if (!licenseConfigured(env)) {
+        return json({ error: 'License backend is not configured' }, 503)
+      }
+      try {
+        const catalog = await backendProductCatalog(env)
+        return json({ products: catalog, source: 'backend' })
+      } catch (e: any) {
+        return json({ error: `License catalog unavailable: ${e?.message || 'backend error'}` }, 502)
+      }
     }
 
     // ---------- PLANS ----------

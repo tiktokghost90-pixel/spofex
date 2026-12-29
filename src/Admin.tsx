@@ -5,7 +5,7 @@ import {
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
   adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminSettings, adminSaveSettings,
-  adminCoupons, adminCouponAction,
+  adminCoupons, adminCouponAction, adminLicenseCatalog,
   type Product,
 } from './data/store'
 
@@ -24,14 +24,18 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'ended' | 'revoked'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
+  const [licenseCatalog, setLicenseCatalog] = useState<{ id: string; types: number }[]>([])
 
   const loadAll = async () => {
     try {
-      const [p, s, o, c, g] = await Promise.all([
+      const [p, s, o, c, g, lc] = await Promise.all([
         adminProducts(), adminSettings(), adminOrders(), adminCoupons(), adminGrants(),
+        adminLicenseCatalog().catch(() => ({ products: [] })),
       ])
+      setLicenseCatalog(lc.products || [])
       setProductsState((p.products || []).map((x: any) => ({
         id: x.id, name: x.name, about: x.about, image: x.image,
+        license_product: x.license_product || null,
         plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible })),
       })))
       setSettingsState(s.settings || {})
@@ -117,6 +121,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
         name: formData.get('product_name'),
         about: formData.get('product_about'),
         image: formData.get('product_image'),
+        license_product: formData.get('license_product'),
       })
       setMsg('Product added successfully!')
       await refresh()
@@ -136,6 +141,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
         name: formData.get('product_name'),
         about: formData.get('product_about'),
         image: formData.get('product_image'),
+        license_product: formData.get('license_product'),
       })
       setMsg('Product updated successfully!')
       await refresh()
@@ -408,6 +414,17 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <input name="product_name" className="field" placeholder="Product name" required />
                 <input name="product_about" className="field" placeholder="Description" required />
                 <input name="product_image" className="field" placeholder="Image URL" />
+                <div>
+                  <label className="block mb-2 text-sm font-medium">Launcher License / Entitlement</label>
+                  <select name="license_product" className="field" required defaultValue="">
+                    <option value="" disabled>Select license…</option>
+                    {licenseCatalog.map((c) => (
+                      <option key={c.id} value={c.id}>{c.id[0].toUpperCase() + c.id.slice(1)} ({c.types} type{c.types === 1 ? '' : 's'})</option>
+                    ))}
+                    {!licenseCatalog.length && <option value="" disabled>License catalog unavailable</option>}
+                  </select>
+                  <p className="text-xs muted mt-1">Which Launcher license this product activates. Duration is set per-plan below.</p>
+                </div>
               </div>
               <button className="btn py-3 font-semibold">Add Product</button>
             </form>
@@ -441,6 +458,19 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                   <input name="product_name" className="field" placeholder="Product name" defaultValue={p.name} />
                   <input name="product_about" className="field" placeholder="Description" defaultValue={p.about} />
                   <input name="product_image" className="field" placeholder="Image URL" defaultValue={p.image} />
+                  <div>
+                    <label className="block mb-2 text-sm font-medium">Launcher License / Entitlement</label>
+                    <select name="license_product" className="field" defaultValue={p.license_product || ''}>
+                      <option value="">— Unassigned —</option>
+                      {licenseCatalog.map((c) => (
+                        <option key={c.id} value={c.id}>{c.id[0].toUpperCase() + c.id.slice(1)} ({c.types} type{c.types === 1 ? '' : 's'})</option>
+                      ))}
+                      {p.license_product && !licenseCatalog.some((c) => c.id === p.license_product) && (
+                        <option value={p.license_product}>{p.license_product} (current)</option>
+                      )}
+                    </select>
+                    {!p.license_product && <p className="text-xs text-yellow-400 mt-1">⚠ No license assigned — purchases of this product will fail until one is set.</p>}
+                  </div>
                   {p.image && (
                     <div className="mt-2">
                       <p className="muted text-xs mb-2">Preview:</p>

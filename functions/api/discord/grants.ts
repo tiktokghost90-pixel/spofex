@@ -135,7 +135,7 @@ export const grantAccess = async (
   // Give the role (idempotent — Discord ignores duplicates).
   // skipRole: caller assigns it later via assignSubscriptionRole (fast interaction path)
   if (opts.skipRole) {
-    return { ok: true, extended: !!existing, expiresAt, planLabel: plan.label, productName: plan.product_name, rolePending: true, grantId }
+    return { ok: true, extended: !!existing, expiresAt, planLabel: plan.label, productName: plan.product_name, productId: plan.product_id, rolePending: true, grantId }
   }
   try {
     await discordFetch(env, `/guilds/${s.guildId}/members/${opts.memberId}/roles/${roleId}`, { method: 'PUT' })
@@ -149,6 +149,7 @@ export const grantAccess = async (
     expiresAt,
     planLabel: plan.label,
     productName: plan.product_name,
+    productId: plan.product_id,
     grantId,
   }
 }

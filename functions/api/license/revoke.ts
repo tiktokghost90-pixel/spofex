@@ -1,7 +1,7 @@
 import type { Env } from '../../../types/env'
 import {
   licenseConfigured, getCustomer, backendEligible, signedWebhookPost,
-  backendProductForName,
+  resolveBackendProduct,
 } from './client'
 import { discordFetch, getDiscordSettings } from '../discord/lib'
 
@@ -33,13 +33,13 @@ const unitExternalIds = (order: any, item: any): string[] => {
 const otherValidPurchaseExists = async (env: Env, order: any, backendProduct: string): Promise<boolean> => {
   if (!order.discord_member_id) return false
   const rows = await env.DB.prepare(
-    `SELECT oi.product_name FROM order_items oi
+    `SELECT oi.product_name, oi.product_id FROM order_items oi
      JOIN orders o ON oi.order_id = o.id
      WHERE o.discord_member_id = ? AND o.id != ? AND o.status = 'paid'
        AND oi.fulfillment_status = 'fulfilled'`
   ).bind(String(order.discord_member_id), order.id).all<any>()
   for (const r of rows.results || []) {
-    const bp = await backendProductForName(env, String(r.product_name || ''))
+    const bp = await resolveBackendProduct(env, { productId: r.product_id, productName: r.product_name })
     if (bp && bp === backendProduct) return true
   }
   return false
@@ -129,9 +129,12 @@ const processItem = async (env: Env, order: any, item: any, customer: any, custo
     ).bind(status, error, attemptsDelta, item.id).run()
 
   try {
-    const backendProduct = await backendProductForName(env, String(item.product_name || ''))
+    const backendProduct = await resolveBackendProduct(env, {
+      productId: item.product_id,
+      productName: item.product_name,
+    })
     if (!backendProduct) {
-      await finish('manual_review', `Cannot map "${item.product_name}" to a backend product — verify license_product_map`)
+      await finish('manual_review', `Cannot resolve "${item.product_name}" to a license product — assign Launcher License in Admin → Products`)
       return
     }
     if (customerLookupFailed) {

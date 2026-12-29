@@ -45,7 +45,53 @@ export const backendProductForName = async (env: Env, productName: string): Prom
   const map = await getProductMap(env)
   const name = String(productName || '')
   const hit = map[name.toLowerCase()] || map[normName(name)]
-  return hit && ['executor', 'spoofer'].includes(hit) ? hit : null
+  return hit && VALID_BACKEND_PRODUCTS.includes(hit as any) ? hit : null
+}
+
+// The only license products the backend/launcher support.
+export const VALID_BACKEND_PRODUCTS = ['executor', 'spoofer'] as const
+
+// Distinct license products present in the live backend catalog
+// (GET /bot/types). Returns [{id, types}] — real identifiers only.
+export const backendProductCatalog = async (env: Env): Promise<{ id: string; types: number }[]> => {
+  const types = await getSubscriptionTypes(env)
+  const counts = new Map<string, number>()
+  for (const t of types) {
+    const p = String(t?.product || '')
+    if (p) counts.set(p, (counts.get(p) || 0) + 1)
+  }
+  return [...counts.entries()].map(([id, types]) => ({ id, types }))
+}
+
+// True when `value` is a backend license product we can sell against:
+// must be a known enum AND (when the catalog is reachable) present in it.
+export const isSupportedLicenseProduct = async (env: Env, value: string): Promise<boolean> => {
+  const v = String(value || '').toLowerCase()
+  if (!VALID_BACKEND_PRODUCTS.includes(v as any)) return false
+  try {
+    const catalog = await backendProductCatalog(env)
+    if (catalog.length && !catalog.some(c => c.id === v)) return false
+  } catch { /* catalog unreachable — enum check above still applies */ }
+  return true
+}
+
+// Single resolution path shared by purchases, /giveaccess and revocation:
+// the product's saved license_product assignment wins; the legacy
+// license_product_map name lookup is only a fallback for products that
+// have not been assigned yet.
+export const resolveBackendProduct = async (
+  env: Env,
+  opts: { productId?: string | number | null; productName?: string | null }
+): Promise<string | null> => {
+  if (opts.productId != null && opts.productId !== '') {
+    try {
+      const row: any = await env.DB.prepare('SELECT license_product FROM products WHERE id = ?')
+        .bind(String(opts.productId)).first()
+      const v = String(row?.license_product || '').toLowerCase()
+      if (VALID_BACKEND_PRODUCTS.includes(v as any)) return v
+    } catch { /* column may not exist on very old DBs — fall through */ }
+  }
+  return backendProductForName(env, String(opts.productName || ''))
 }
 
 // ---------- HMAC-signed webhook POST (purchase / refund) ----------

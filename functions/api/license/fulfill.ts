@@ -2,14 +2,16 @@ import type { Env } from '../../../types/env'
 import {
   licenseConfigured, getSubscriptionTypes, signedWebhookPost,
   getCustomer, ensureKey, revealKey, encryptKey, decryptKey, backendEligible,
-  backendProductForName,
+  resolveBackendProduct,
 } from './client'
 import { discordFetch, getDiscordSettings, getOrderItems } from '../discord/lib'
 import { resolvePlanDuration, LIFETIME_EXPIRY } from '../discord/grants'
 
 // ---------- Product mapping ----------
-// Website product name -> backend product enum lives in client.ts
-// (backendProductForName) so fulfillment and revocation share it.
+// Store product -> backend license product resolution lives in client.ts
+// (resolveBackendProduct): the product's saved license_product assignment
+// wins, legacy license_product_map name lookup is the fallback. Shared by
+// fulfillment, /giveaccess and revocation.
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '')
 
@@ -48,10 +50,13 @@ const buildSubscriptionSpec = async (env: Env, item: any): Promise<any> => {
     return { ok: false, permanent: true, error: `Plan "${planLabel}" is excluded from license fulfillment` }
   }
 
-  const backendProduct = await backendProductForName(env, productName)
+  const backendProduct = await resolveBackendProduct(env, {
+    productId: item.product_id,
+    productName,
+  })
 
   if (!backendProduct) {
-    return { ok: false, permanent: true, error: `No backend product mapping for "${productName}" — add it to license_product_map setting` }
+    return { ok: false, permanent: true, error: `No license assignment for "${productName}" — set Launcher License in Admin → Products` }
   }
 
   let types: any[] = []
@@ -492,12 +497,13 @@ export const retryDelivery = async (env: Env, orderId: string) => {
 // One signed purchase call for a manual grant. Returns normalized result.
 const grantPurchaseCall = async (env: Env, opts: {
   externalId: string; discordId: string; discordUsername?: string;
-  productName: string; planLabel: string; planId: number;
+  productName: string; planLabel: string; planId: number; productId?: string | number | null;
 }): Promise<any> => {
   const spec = await buildSubscriptionSpec(env, {
     product_name: opts.productName,
     plan_label: opts.planLabel,
     plan_id: opts.planId,
+    product_id: opts.productId,
   })
   if (!spec.ok) {
     return { ok: false, permanent: !!spec.permanent, error: String(spec.error) }
@@ -599,6 +605,7 @@ const sendGrantDM = async (env: Env, discordId: string, opts: {
 export const processGiveAccessLicense = async (env: Env, opts: {
   grantId: number; memberId: string; memberName?: string;
   productName: string; planLabel: string; planId: number; expiresAt: number;
+  productId?: string | number | null;
 }): Promise<any> => {
   if (!licenseConfigured(env)) {
     return { ok: false, skipped: true, error: 'License backend is not configured' }
@@ -638,6 +645,7 @@ export const processGiveAccessLicense = async (env: Env, opts: {
     productName: opts.productName,
     planLabel: opts.planLabel,
     planId: opts.planId,
+    productId: opts.productId,
   })
   if (!r.ok) return fail(r.error || 'License grant failed', !!r.permanent)
 

@@ -1,5 +1,5 @@
 export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number; visible?: number }
-export type Product = { id: string; name: string; about: string; image: string; plans: Plan[]; visible?: number; sort_order?: number }
+export type Product = { id: string; name: string; about: string; image: string; plans: Plan[]; visible?: number; sort_order?: number; license_product?: string | null }
 
 export const DEFAULT_SETTINGS = {
   site_name: 'SpoFex',
@@ -156,6 +156,7 @@ export const adminResendDM = (id: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, resend_dm: true }) })
 export const adminRetryRevoke = (id: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, retry_revoke: true }) })
+export const adminLicenseCatalog = () => adminApi('license_catalog')
 export const adminPostLicensePanel = () =>
   adminApi('license_panel', { method: 'POST', body: '{}' })
 export const adminSettings = () => adminApi('settings')

@@ -650,6 +650,7 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
             planLabel: result.planLabel,
             planId,
             expiresAt: Number(result.expiresAt),
+            productId: (result as any).productId ?? null,
           })
           if (lic.skipped) {
             lines.push(`⚠️ License backend not configured — Discord access granted, no license key issued.`)
