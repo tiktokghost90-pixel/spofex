@@ -475,6 +475,7 @@ export const SETUPDATE_COMMAND = {
     { type: 3, name: 'sha256', description: 'SHA-256 hex of the file (Get-FileHash)', required: true },
     { type: 3, name: 'notes', description: 'Short release notes', required: false },
     { type: 5, name: 'required', description: 'Force update before launcher use', required: false },
+    { type: 7, name: 'channel', description: 'Channel for the release announcement (default: configured release channel)', required: false, channel_types: [0, 5] },
   ],
 }
 

@@ -821,6 +821,35 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean) 
   }
 }
 
+// Best-effort bot permission check for a channel: OR of @everyone + the
+// bot member's role permissions, minus @everyone deny overwrites. Discord's
+// own 403 on the actual post remains the authoritative check for role-level
+// overwrites — this just gives a clear error before we try.
+const botChannelPermissions = async (env: Env, guildId: string, _channelId: string, chan: any) => {
+  try {
+    const me: any = await discordFetch(env, `/guilds/${guildId}/members/@me`)
+    const roleIds: string[] = Array.isArray(me?.roles) ? me.roles : []
+    let perms = 0n
+    const everyone: any = await discordFetch(env, `/guilds/${guildId}/roles/${guildId}`).catch(() => null)
+    if (everyone?.permissions) perms |= BigInt(everyone.permissions)
+    for (const rid of roleIds) {
+      const r: any = await discordFetch(env, `/guilds/${guildId}/roles/${rid}`).catch(() => null)
+      if (r?.permissions) perms |= BigInt(r.permissions)
+    }
+    const ow = Array.isArray(chan?.permission_overwrites) ? chan.permission_overwrites : []
+    for (const o of ow) {
+      if (o.type === 0 && String(o.id) === String(guildId)) perms &= ~BigInt(o.deny || '0')
+    }
+    const missing: string[] = []
+    if (!(perms & 1024n)) missing.push('View Channel')
+    if (!(perms & 2048n)) missing.push('Send Messages')
+    if (!(perms & 16384n)) missing.push('Embed Links')
+    return missing.length ? { ok: false, missing: missing.join(', ') } : { ok: true }
+  } catch {
+    return { ok: false, missing: 'permission lookup failed' }
+  }
+}
+
 // /setupdate — admin-only launcher release publisher. Writes the manifest
 // served at GET /api/release/latest and upserts ONE persistent Discord
 // release card (PATCH when it exists, POST once otherwise).
@@ -870,9 +899,42 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
         return
       }
 
+      // ---- Target channel: explicit option > saved release_channel_id > orders channel ----
+      const channelOpt = get('channel')
+      let targetChannel: string | null = null
+      if (channelOpt) {
+        targetChannel = String(channelOpt)
+        // Validate: real channel, same guild, text(0) or announcement(5) type,
+        // and the bot can view/send/embed there.
+        let chan: any = null
+        try {
+          chan = await discordFetch(env, `/channels/${targetChannel}`)
+        } catch {
+          await safeEditOriginal(env, app, token, '⚠️ Could not read that channel — check the ID and bot access.')
+          return
+        }
+        if (!chan || chan.guild_id !== guildId || ![0, 5].includes(chan.type)) {
+          await safeEditOriginal(env, app, token, '⚠️ Pick a text or announcement channel in this server.')
+          return
+        }
+        const perms = await botChannelPermissions(env, guildId, targetChannel, chan)
+        if (!perms.ok) {
+          await safeEditOriginal(env, app, token, `⚠️ Bot lacks permission in that channel (${perms.missing}) — grant View Channel, Send Messages and Embed Links.`)
+          return
+        }
+        // Persist as the configured default release channel
+        await env.DB.prepare(
+          'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
+        ).bind('release_channel_id', targetChannel).run()
+      } else {
+        const saved: any = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'release_channel_id'`).first()
+        targetChannel = saved?.value || null
+      }
+
       const s = await getDiscordSettings(env)
-      if (!s.ordersChannelId) {
-        await safeEditOriginal(env, app, token, '⚠️ Orders channel not configured — cannot post the release card.')
+      if (!targetChannel) targetChannel = s.ordersChannelId
+      if (!targetChannel) {
+        await safeEditOriginal(env, app, token, '⚠️ No release channel configured — pass the channel option or set the orders channel.')
         return
       }
 
@@ -881,6 +943,7 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
       let prev: any = {}
       try { prev = row?.value ? JSON.parse(row.value) : {} } catch { prev = {} }
       const now = Math.floor(Date.now() / 1000)
+      const sameChannel = prev.card_channel_id === targetChannel
       const release = {
         version,
         name: `SpoFex Launcher v${version}`,
@@ -891,8 +954,25 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
         sha256,
         publishedAt: prev.publishedAt || now,
         updatedAt: now,
-        card_channel_id: prev.card_channel_id || s.ordersChannelId,
-        card_message_id: prev.card_message_id || null,
+        card_channel_id: targetChannel,
+        // Old message id only counts if the card lives in the SAME channel
+        card_message_id: sameChannel ? (prev.card_message_id || null) : null,
+      }
+
+      // Channel changed: mark the OLD announcement as moved so it can't be
+      // mistaken for the latest release, then post fresh in the new channel.
+      if (prev.card_channel_id && prev.card_channel_id !== targetChannel && prev.card_message_id) {
+        try {
+          await discordFetch(env, `/channels/${prev.card_channel_id}/messages/${prev.card_message_id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              content: `## 🚀 **SPOFEX LAUNCHER — RELEASE MOVED**\nThis announcement moved to <#${targetChannel}>.`,
+              components: [],
+            }),
+          })
+        } catch (e) {
+          console.error('release card move-notice failed:', e)
+        }
       }
 
       const cardBody = {
