@@ -92,6 +92,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       discord_admin_role_id: formData.get('discord_admin_role_id') as string,
       discord_ticket_category_id: formData.get('discord_ticket_category_id') as string,
       discord_subscription_role_id: formData.get('discord_subscription_role_id') as string,
+      license_center_channel_id: formData.get('license_center_channel_id') as string,
       require_server_member: formData.get('require_server_member') ? '1' : '0',
       auto_create_ticket: formData.get('auto_create_ticket') ? '1' : '0',
       auto_grant_role: formData.get('auto_grant_role') ? '1' : '0',
@@ -625,6 +626,11 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <label className="block mb-2 text-sm font-medium">Subscription Role ID</label>
                 <input name="discord_subscription_role_id" className="field" placeholder="Role given for any active grant" defaultValue={settings.discord_subscription_role_id || ''} />
               </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">License Center Channel ID</label>
+                <input name="license_center_channel_id" className="field" placeholder="Channel where the License Center panel is posted" defaultValue={settings.license_center_channel_id || ''} />
+                <p className="text-xs muted mt-1">Paste the channel ID (right-click channel → Copy Channel ID). Separate from the Orders Channel and the release channel.</p>
+              </div>
               <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
                 <input type="checkbox" name="require_server_member" defaultChecked={settings.require_server_member === '1' || settings.require_server_member === 'true'} className="w-4 h-4" />
                 <span className="text-sm">Require server membership at checkout</span>
@@ -637,7 +643,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <button type="button" className="btn btn-outline py-2 px-4 text-sm" onClick={async () => {
                   try {
                     const res = await adminPostLicensePanel()
-                    setMsg(res?.success ? 'License Center panel posted/updated in the orders channel' : 'Failed: ' + (res?.error || 'unknown'))
+                    setMsg(res?.success ? `License Center panel posted/updated in channel ${res.channel_id || ''}` : 'Failed: ' + (res?.error || 'unknown'))
                   } catch (e: any) { setMsg('Failed: ' + e.message) }
                 }}>Post / update License Center panel</button>
               </div>

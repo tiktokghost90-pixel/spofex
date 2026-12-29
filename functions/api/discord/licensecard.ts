@@ -7,10 +7,25 @@ import { getCustomer, ensureKey, revealKey, getKeyStatus, licenseConfigured } fr
 // explicitly looking up another user — plaintext is only ever included
 // when `includeKey` is true (the owner themselves).
 
+// Backend subscription statuses (GET /bot/customers/:id → subscriptions[].status)
+// are exactly: 'active' | 'pending' | 'expired' | 'revoked'. The separate
+// `pending` boolean means "awaiting activation" (first HWID/login not yet
+// seen). Key-level state comes from GET /bot/keys/:id/status: `frozen`
+// (+frozenReason — admin freeze OR auto-freeze, e.g. concurrent device)
+// and `banned` (+banReason — permanent).
+const SUB_STATUS: Record<string, string> = {
+  active: '🟢 Active',
+  pending: '🟡 Pending',
+  expired: '⚪ Expired',
+  revoked: '⚫ Revoked',
+}
+
 const subLine = (s: any): string => {
   const product = String(s?.product || 'unknown')
   const name = String(s?.typeName || 'Subscription')
-  const status = String(s?.status || 'unknown')
+  const raw = String(s?.status || 'unknown')
+  const status = SUB_STATUS[raw] || `❔ ${raw}`
+  const awaiting = s?.pending && raw === 'active' ? ' (awaiting activation)' : ''
   let when = ''
   if (s?.lifetime) when = ' · never expires'
   else if (s?.expiresAt) {
@@ -19,8 +34,7 @@ const subLine = (s: any): string => {
   }
   const left = s?.remainingSeconds != null && !s?.lifetime
     ? ` (${Math.max(0, Math.ceil(Number(s.remainingSeconds) / 86400))}d left)` : ''
-  const pend = s?.pending ? ' · pending' : ''
-  return `• **${product} — ${name}**: ${status}${pend}${when}${left}`
+  return `• **${product} — ${name}**: ${status}${awaiting}${when}${left}`
 }
 
 // Returns { ok, content } — content is safe to show ephemerally.
@@ -46,6 +60,8 @@ export const buildLicenseCard = async (env: Env, discordId: string, opts?: { inc
   let keyId: string | null = null
   let keyPreview: string | null = customer.keyPreview || null
   let hwidBound = false
+  let keyFrozen = false
+  let keyBanned = false
   try {
     const ensured: any = await ensureKey(env, discordId) // existing key only — customer exists
     keyId = ensured?.keyId ? String(ensured.keyId) : null
@@ -54,6 +70,8 @@ export const buildLicenseCard = async (env: Env, discordId: string, opts?: { inc
       const doc: any = st.json?.key || null
       if (doc) {
         hwidBound = !!doc.hwidBound
+        keyFrozen = !!doc.frozen
+        keyBanned = !!doc.banned
         if (doc.frozen) lines.push('🔒 **Frozen**' + (doc.frozenReason ? ` — ${doc.frozenReason}` : ''))
         if (doc.banned) lines.push('⛔ **Banned**' + (doc.banReason ? ` — ${doc.banReason}` : ''))
         keyPreview = doc.keyPreview || keyPreview
@@ -66,6 +84,11 @@ export const buildLicenseCard = async (env: Env, discordId: string, opts?: { inc
   if (opts?.label) lines.push(`**${opts.label}**`, '')
   lines.push(`🔑 Key: \`${keyPreview || 'hidden'}\``)
   if (hwidBound) lines.push('🖥️ HWID-bound')
+  // Explicit key-level state — only claim "Active" when the backend key
+  // document confirms it is neither frozen nor banned.
+  if (keyBanned) lines.push('**Status: ⛔ Banned**')
+  else if (keyFrozen) lines.push('**Status: 🔒 Frozen**')
+  else lines.push('**Status: ✅ Active**')
   lines.push('')
 
   const subs: any[] = Array.isArray(customer.subscriptions) ? customer.subscriptions : []
@@ -74,6 +97,9 @@ export const buildLicenseCard = async (env: Env, discordId: string, opts?: { inc
   } else {
     lines.push('**Subscriptions**')
     for (const s of subs) lines.push(subLine(s))
+    // Distinguish "has key but nothing usable" from an actually active sub.
+    const hasLive = subs.some((s: any) => s?.status === 'active' && !s?.pending)
+    if (!hasLive) lines.push('', '_No Active Subscription._')
   }
 
   // Plaintext key — ONLY for the owner viewing their own card.

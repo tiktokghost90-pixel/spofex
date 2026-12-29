@@ -1,5 +1,5 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus, discordFetch, getDiscordSettings, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense } from './discord/lib'
+import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, botChannelPermissions } from './discord/lib'
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled, cancelPaidOrder } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
 import { retryBackendRevoke, processBackendRevokes } from './license/revoke'
@@ -408,6 +408,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         admin_role: !!settings.discord_admin_role_id,
         ticket_category: !!settings.discord_ticket_category_id,
         subscription_role: !!settings.discord_subscription_role_id,
+        license_center_channel: !!settings.license_center_channel_id,
         bot_token: !!(env as any).DISCORD_BOT_TOKEN,
         public_key: !!(env as any).DISCORD_PUBLIC_KEY,
         application_id: !!(env as any).DISCORD_APPLICATION_ID,
@@ -457,12 +458,39 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     }
 
     // ---------- LICENSE CENTER PANEL ----------
-    // Posts (or updates) the persistent "My License" panel in the orders
-    // channel. Panel message id is stored in settings so re-posting edits
-    // the same message instead of spamming the channel.
+    // Posts (or updates) the persistent "My License" panel in the channel
+    // configured via settings.license_center_channel_id. Panel message id +
+    // channel id are stored in settings so re-posting edits the same message
+    // instead of spamming; a channel change retires the old panel safely.
     if (action === 'license_panel' && method === 'POST') {
       const cfg = await getDiscordSettings(env)
-      if (!cfg.ordersChannelId) return json({ error: 'Discord orders channel not configured' }, 400)
+      if (!cfg.guildId) return json({ error: 'Discord guild not configured' }, 400)
+
+      const rawChannel = (await getSetting(env, 'license_center_channel_id')).trim()
+      if (!rawChannel) return json({ error: 'License Center Channel ID is not configured — set it in Settings → Discord first' }, 400)
+      if (!/^\d{15,25}$/.test(rawChannel)) {
+        return json({ error: `Invalid License Center Channel ID "${rawChannel}" — must be a numeric Discord channel ID` }, 400)
+      }
+      const channelId = rawChannel
+
+      // Verify the channel exists in our guild, is a text/announcement
+      // channel, and the bot can post embeds there.
+      let chan: any
+      try {
+        chan = await discordFetch(env, `/channels/${channelId}`)
+      } catch (e: any) {
+        return json({ error: `Could not access channel ${channelId}: ${e?.message || 'Discord API error'}` }, 502)
+      }
+      if (!chan || String(chan.guild_id) !== String(cfg.guildId)) {
+        return json({ error: `Channel ${channelId} not found in the configured guild` }, 400)
+      }
+      if (![0, 5].includes(chan.type)) {
+        return json({ error: `Channel ${channelId} is not a text or announcement channel (type ${chan.type})` }, 400)
+      }
+      const perms = await botChannelPermissions(env, cfg.guildId, channelId, chan)
+      if (!perms.ok) {
+        return json({ error: `Bot lacks permission in channel ${channelId}: missing ${perms.missing}` }, 400)
+      }
 
       const rows = await env.DB.prepare(
         `SELECT key, value FROM settings WHERE key IN ('license_panel_message_id','license_panel_channel_id')`
@@ -471,7 +499,13 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       for (const r of rows.results) saved[r.key] = r.value
 
       const payload = {
-        content: '## 🔑 SPOFEX License Center\nClick **My License** to view your key and subscriptions — the reply is visible only to you.',
+        embeds: [{
+          title: '🔑 SpoFex — Check Your License',
+          description: 'Click the **My License** button below to view your license key, subscription details, remaining time, and current license status.\n\nKeep your license information private and secure.',
+          color: 0x1e1f22,
+          footer: { text: 'SpoFex License System' },
+          timestamp: new Date().toISOString(),
+        }],
         components: [{
           type: 1,
           components: [{ type: 2, style: 1, label: 'My License', custom_id: 'my_license', emoji: { name: '🔑' } }],
@@ -479,22 +513,45 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         allowed_mentions: { parse: [] },
       }
 
-      if (saved.license_panel_message_id && saved.license_panel_channel_id === cfg.ordersChannelId) {
-        await discordFetch(env, `/channels/${cfg.ordersChannelId}/messages/${saved.license_panel_message_id}`, {
+      // Same channel → patch the existing message, never duplicate.
+      if (saved.license_panel_message_id && saved.license_panel_channel_id === channelId) {
+        await discordFetch(env, `/channels/${channelId}/messages/${saved.license_panel_message_id}`, {
           method: 'PATCH',
           body: JSON.stringify(payload),
         })
-        return json({ success: true, updated: true })
+        return json({ success: true, updated: true, channel_id: channelId })
       }
 
-      const msg: any = await discordFetch(env, `/channels/${cfg.ordersChannelId}/messages`, {
+      // Channel changed → retire the old panel (strip the button, mark moved)
+      // so it can't be mistaken for the live one, then post fresh.
+      if (saved.license_panel_message_id && saved.license_panel_channel_id) {
+        try {
+          await discordFetch(env, `/channels/${saved.license_panel_channel_id}/messages/${saved.license_panel_message_id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              embeds: [{
+                title: '🔑 SpoFex — Check Your License',
+                description: `This License Center panel has moved to <#${channelId}>.`,
+                color: 0x1e1f22,
+                footer: { text: 'SpoFex License System' },
+              }],
+              components: [],
+              allowed_mentions: { parse: [] },
+            }),
+          })
+        } catch (e) {
+          console.error('license_panel: failed to retire old panel:', e)
+        }
+      }
+
+      const msg: any = await discordFetch(env, `/channels/${channelId}/messages`, {
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      for (const [k, v] of Object.entries({ license_panel_message_id: msg?.id, license_panel_channel_id: cfg.ordersChannelId })) {
+      for (const [k, v] of Object.entries({ license_panel_message_id: msg?.id, license_panel_channel_id: channelId })) {
         if (v) await env.DB.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())').bind(k, String(v)).run()
       }
-      return json({ success: true, message_id: msg?.id })
+      return json({ success: true, message_id: msg?.id, channel_id: channelId })
     }
 
     return json({ error: 'Not found' }, 404)

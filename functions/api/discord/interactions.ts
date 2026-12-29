@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, botChannelPermissions } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery } from '../license/fulfill'
 import { buildLicenseCard } from './licensecard'
@@ -818,35 +818,6 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean) 
   } catch (e) {
     console.error('license card failed:', e)
     return reply('⚠️ Could not load your license right now — try again later.')
-  }
-}
-
-// Best-effort bot permission check for a channel: OR of @everyone + the
-// bot member's role permissions, minus @everyone deny overwrites. Discord's
-// own 403 on the actual post remains the authoritative check for role-level
-// overwrites — this just gives a clear error before we try.
-const botChannelPermissions = async (env: Env, guildId: string, _channelId: string, chan: any) => {
-  try {
-    const me: any = await discordFetch(env, `/guilds/${guildId}/members/@me`)
-    const roleIds: string[] = Array.isArray(me?.roles) ? me.roles : []
-    let perms = 0n
-    const everyone: any = await discordFetch(env, `/guilds/${guildId}/roles/${guildId}`).catch(() => null)
-    if (everyone?.permissions) perms |= BigInt(everyone.permissions)
-    for (const rid of roleIds) {
-      const r: any = await discordFetch(env, `/guilds/${guildId}/roles/${rid}`).catch(() => null)
-      if (r?.permissions) perms |= BigInt(r.permissions)
-    }
-    const ow = Array.isArray(chan?.permission_overwrites) ? chan.permission_overwrites : []
-    for (const o of ow) {
-      if (o.type === 0 && String(o.id) === String(guildId)) perms &= ~BigInt(o.deny || '0')
-    }
-    const missing: string[] = []
-    if (!(perms & 1024n)) missing.push('View Channel')
-    if (!(perms & 2048n)) missing.push('Send Messages')
-    if (!(perms & 16384n)) missing.push('Embed Links')
-    return missing.length ? { ok: false, missing: missing.join(', ') } : { ok: true }
-  } catch {
-    return { ok: false, missing: 'permission lookup failed' }
   }
 }
 
