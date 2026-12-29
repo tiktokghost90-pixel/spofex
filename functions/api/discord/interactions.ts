@@ -99,7 +99,7 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
 
   // License Center panel button — ephemeral card for the clicking user only
   if (customId === 'my_license') {
-    return handleMyLicense(env, interaction, true)
+    return handleMyLicense(env, interaction, true, ctx)
   }
 
   // "Close ticket" on a ticket message → ephemeral confirm prompt
@@ -809,16 +809,27 @@ const handleGrants = async (env: Env, interaction: any) => {
 
 // /key, /status, my_license button — the requesting user's own license card.
 // Always ephemeral; discordId comes from the verified interaction, never input.
-const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean) => {
+// The card needs several backend calls (customer → key status → reveal), which
+// can exceed Discord's ~3s interaction window — so we defer (type 5, ephemeral)
+// and deliver the card as an ephemeral followup via the interaction webhook.
+// No channel message is ever posted for this flow.
+const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean, ctx?: ExecutionContext) => {
   const userId = interaction.member?.user?.id || interaction.user?.id
   if (!userId) return reply('Could not identify your Discord account.')
-  try {
-    const card = await buildLicenseCard(env, userId, { includeKey })
-    return json({ type: 4, data: { content: card.content.slice(0, 2000), flags: 64 } })
-  } catch (e) {
-    console.error('license card failed:', e)
-    return reply('⚠️ Could not load your license right now — try again later.')
+  const app = whAppId(interaction, env)
+  const token = interaction.token
+  const deferred = json({ type: 5, data: { flags: 64 } })
+  const work = async () => {
+    try {
+      const card = await buildLicenseCard(env, userId, { includeKey })
+      await followup(env, app, token, card.content.slice(0, 1900))
+    } catch (e) {
+      console.error('license card failed:', e)
+      await safeFollowup(env, app, token, '⚠️ Could not load your license right now — try again later.')
+    }
   }
+  if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
+  return deferred
 }
 
 // /setupdate — admin-only launcher release publisher. Writes the manifest

@@ -245,7 +245,11 @@ export const markOrderMessageCancelled = async (env: Env, orderId: string, actor
 // overwrites — this just gives a clear error before we try.
 export const botChannelPermissions = async (env: Env, guildId: string, _channelId: string, chan: any) => {
   try {
+    // members/@me is the one unguarded fetch — if it fails (bot removed from
+    // guild, token/guild mismatch) we cannot compute role perms at all, so
+    // report WHICH lookup failed instead of a bare "permission lookup failed".
     const me: any = await discordFetch(env, `/guilds/${guildId}/members/@me`)
+      .catch((e) => { throw new Error(`bot member lookup failed: ${e?.message || e}`) })
     const roleIds: string[] = Array.isArray(me?.roles) ? me.roles : []
     let perms = 0n
     const everyone: any = await discordFetch(env, `/guilds/${guildId}/roles/${guildId}`).catch(() => null)
@@ -263,8 +267,8 @@ export const botChannelPermissions = async (env: Env, guildId: string, _channelI
     if (!(perms & 2048n)) missing.push('Send Messages')
     if (!(perms & 16384n)) missing.push('Embed Links')
     return missing.length ? { ok: false, missing: missing.join(', ') } : { ok: true }
-  } catch {
-    return { ok: false, missing: 'permission lookup failed' }
+  } catch (e) {
+    return { ok: false, missing: `permission lookup failed (${e instanceof Error ? e.message.slice(0, 120) : 'unknown'})` }
   }
 }
 
