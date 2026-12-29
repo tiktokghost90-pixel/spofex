@@ -261,17 +261,16 @@ export const cancelPaidOrder = async (env: Env, orderId: string, actor?: { id?: 
 }
 
 // End all active access a member has for one product (/removeaccess).
-// Revokes each D1 grant, then revokes the BACKEND subscription for the
-// product — the launcher/My License treat the backend as the source of
-// truth, so D1-only removal would leave access effectively intact.
-// Shared paid orders block the backend revoke (reported, not hidden).
+// Order matters: the BACKEND is revoked and verified FIRST (exact
+// subscription ids, shared-purchase guard). D1 grant rows and the
+// Discord role are only touched after the backend outcome is known —
+// if backend revocation fails or is blocked by a shared paid purchase,
+// nothing is hidden or half-removed: grants stay, the role stays, and
+// the caller reports the real failure.
 export const endProductAccess = async (env: Env, memberId: string, productId: string, actor?: { id?: string; name?: string }) => {
   const rows = await env.DB.prepare(
     `SELECT id FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0`
   ).bind(memberId, productId).all<any>()
-  for (const g of rows.results) {
-    await revokeGrant(env, g.id, actor)
-  }
 
   // Backend revocation — only when the license backend is configured.
   let backend: any = { ok: true, skipped: 'not configured' }
@@ -282,16 +281,29 @@ export const endProductAccess = async (env: Env, memberId: string, productId: st
         memberId,
         productId,
         productName: prod?.name || null,
+        actor,
       })
     } catch (e) {
       backend = { ok: false, error: e instanceof Error ? e.message : String(e) }
     }
   }
 
+  // Backend failed or was blocked (shared purchase / partial failure):
+  // leave D1 grants and the role untouched so state stays consistent —
+  // the member's access genuinely still exists.
+  if (backend.ok === false) {
+    await resyncRoleForMember(env, memberId)
+    return { ok: false, count: 0, backend }
+  }
+
+  for (const g of rows.results) {
+    await revokeGrant(env, g.id, actor)
+  }
+
   // Role follows REAL state: remaining D1 grants + backend eligibility.
   await resyncRoleForMember(env, memberId)
 
-  return { ok: backend.ok !== false, count: rows.results.length, backend }
+  return { ok: true, count: rows.results.length, backend }
 }
 
 // ---------- Cron: expire grants every 5 minutes ----------

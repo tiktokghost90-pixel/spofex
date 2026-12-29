@@ -623,20 +623,21 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         // Legacy whole-product path result (endProductAccess shape).
         if (result && typeof result.count === 'number') {
           if (!result.ok) {
+            // Backend revoke failed/blocked — D1 grants and role were left
+            // untouched on purpose so state stays consistent.
+            const b = result.backend || {}
             await safeEditOriginal(env, app, token,
-              `⚠️ Removed **${result.count}** D1 grant(s), but backend revocation failed: ${result.backend?.error || 'unknown'} — access may still be active. Resolve manually.`)
+              `⚠️ Access was NOT removed — backend revocation failed: ${b.error || 'unknown'}.${b.shared ? '' : ' D1 grants and the role were left unchanged; resolve the backend issue and try again.'}`)
             return
           }
           const b = result.backend || {}
           const backendNote = b.skipped
             ? ''
-            : b.shared
-              ? `\n⚠️ Backend: ${b.error}`
-              : b.ok
-                ? `\nBackend: ✅ revoked ${b.revoked ?? 0} purchase reference(s)${b.note ? ` (${b.note})` : ''}`
-                : `\n⚠️ Backend: ${b.error || 'revocation incomplete'}`
+            : b.ok && b.revoked != null
+              ? `\nBackend: ✅ revoked ${b.revoked} subscription(s)${b.note ? ` (${b.note})` : ''}`
+              : `\n⚠️ Backend: ${b.error || 'revocation incomplete'}`
           await safeEditOriginal(env, app, token,
-            `✅ Removed **${result.count}** subscription(s) for <@${memberId}>.${backendNote}\nThe role now reflects remaining grants + backend state.`)
+            `✅ Removed **${result.count}** D1 grant(s) and backend access for <@${memberId}>.${backendNote}\nThe role now reflects remaining grants + backend state.`)
           return
         }
         await safeEditOriginal(env, app, token, '⚠️ Unexpected result — check the backend manually.')

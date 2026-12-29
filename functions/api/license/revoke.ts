@@ -291,57 +291,40 @@ export const retryBackendRevoke = async (env: Env, orderId: string) => {
   return processBackendRevokes(env, orderId)
 }
 
-// Shared-subscription guard: another paid+fulfilled order item for the
-// same member that resolves to the same backend product keeps the sub alive.
-const paidOrderUsesBackendProduct = async (env: Env, memberId: string, backendProduct: string): Promise<boolean> => {
-  const otherRows = await env.DB.prepare(
-    `SELECT oi.product_id, oi.product_name FROM order_items oi
+// Order ids of the grants this /removeaccess call is ending. Purchases
+// represented by those grants are "covered" by the removal — every OTHER
+// paid+fulfilled order for the same backend product is NOT, and its
+// subscription dependency must block revocation (shared sub protection).
+const coveredOrderIds = async (env: Env, memberId: string, productId: string): Promise<Set<string>> => {
+  const rows = await env.DB.prepare(
+    `SELECT DISTINCT order_id FROM grants WHERE member_id = ? AND product_id = ? AND order_id IS NOT NULL`
+  ).bind(memberId, productId).all<any>()
+  return new Set((rows.results || []).map((r: any) => String(r.order_id)))
+}
+
+// True when the member has a paid, fulfilled order — NOT covered by the
+// grants being removed — that resolves to the same backend product. The
+// backend keeps ONE shared subscription per (user, product), so revoking
+// it would silently break that other purchase's access.
+const uncoveredPaidPurchaseExists = async (
+  env: Env, memberId: string, backendProduct: string, covered: Set<string>
+): Promise<boolean> => {
+  const rows = await env.DB.prepare(
+    `SELECT oi.order_id, oi.product_id, oi.product_name FROM order_items oi
      JOIN orders o ON oi.order_id = o.id
      WHERE o.discord_member_id = ? AND o.status = 'paid'
        AND oi.fulfillment_status = 'fulfilled'`
   ).bind(memberId).all<any>()
-  for (const r of otherRows.results || []) {
+  for (const r of rows.results || []) {
+    if (covered.has(String(r.order_id))) continue
     const bp = await resolveBackendProduct(env, { productId: r.product_id, productName: r.product_name })
-    if (bp === backendProduct) return true
+    if (bp && bp === backendProduct) return true
   }
   return false
 }
 
-// Collect purchase externalIds for a member+store product, with a
-// typeName hint (plan label) used to predict which backend subscription
-// a refund webhook would revoke. Sources: grants.license_external_id
-// (giveaccess) + order_items.external_id/_u{n} via grants.order_id —
-// same convention as unitExternalIds in this file.
-const collectProductPurchaseRefs = async (
-  env: Env, memberId: string, productId: string, productName?: string | null
-): Promise<{ externalId: string; hint: string | null }[]> => {
-  const refs = new Map<string, string | null>()
-  const grants = await env.DB.prepare(
-    'SELECT id, order_id, license_external_id, plan_label FROM grants WHERE member_id = ? AND product_id = ?'
-  ).bind(memberId, productId).all<any>()
-
-  for (const g of grants.results || []) {
-    if (g.license_external_id) refs.set(String(g.license_external_id), g.plan_label || null)
-    if (g.order_id) {
-      // Only items of THIS product — an order may contain other products
-      // whose purchase references must not be revoked here.
-      const ord: any = await env.DB.prepare('SELECT short_id FROM orders WHERE id = ?').bind(g.order_id).first()
-      const items = await env.DB.prepare(
-        `SELECT id, quantity, external_id, plan_label FROM order_items
-         WHERE order_id = ? AND (product_id = ? OR product_name = ?)`
-      ).bind(g.order_id, productId, productName || '').all<any>()
-      const baseTag = ord?.short_id || String(g.order_id).slice(0, 8)
-      for (const it of items.results || []) {
-        const qty = Math.max(1, Math.floor(Number(it.quantity) || 1))
-        const base = it.external_id || `order_${baseTag}_item_${it.id}`
-        for (let u = 0; u < qty; u++) {
-          refs.set(u === 0 ? base : `${base}_u${u}`, it.plan_label || null)
-        }
-      }
-    }
-  }
-  return [...refs.entries()].map(([externalId, hint]) => ({ externalId, hint }))
-}
+const SHARED_SUB_ERROR = (backendProduct: string) =>
+  `Backend keeps one shared "${backendProduct}" subscription per customer — another paid order still uses it. Revoke via order cancellation or resolve manually.`
 
 // List a member's removable backend subscriptions for one store product.
 // "Removable" = effective status active | pending | expired (never
@@ -360,6 +343,60 @@ export const listProductBackendSubs = async (
   } catch (e) {
     return { ok: false, configured: true, backendProduct, subs: [], error: e instanceof Error ? e.message : String(e) }
   }
+}
+
+// Exact-ID revoke + post-call verification, shared by the picker path
+// (revokeSelectedBackendSub) and the whole-product path
+// (revokeBackendProductAccess). ok=true ONLY when the backend confirms
+// THIS sub id ended up revoked — never claimed otherwise.
+const revokeSubVerified = async (
+  env: Env, memberId: string, sub: any
+): Promise<{ ok: boolean; error?: string; wrongTarget?: boolean }> => {
+  let res: any
+  try {
+    res = await revokeSubscriptionById(env, memberId, String(sub.id))
+  } catch (e) {
+    return { ok: false, error: `Backend revoke call failed: ${e instanceof Error ? e.message : e}` }
+  }
+  if (res.status === 404) {
+    return { ok: false, error: 'Backend reports this subscription no longer exists (stale selection) — run /removeaccess again.' }
+  }
+  if (!(res.ok && res.json?.ok)) {
+    return { ok: false, error: `Backend rejected revocation: HTTP ${res.status} ${(res.json?.error || res.raw || '').slice(0, 200)}` }
+  }
+
+  // Verify against live backend state — the EXACT sub id must now be
+  // revoked. Never report success without this check.
+  const { customer: after } = await getCustomer(env, memberId)
+  const afterSub = (Array.isArray(after?.subscriptions) ? after.subscriptions : [])
+    .find((s: any) => String(s?.id) === String(sub.id))
+  if (afterSub?.status !== 'revoked') {
+    return {
+      ok: false,
+      wrongTarget: true,
+      error: `Backend accepted the revoke but "${sub.typeName || 'the selected subscription'}" still shows as ${afterSub?.status || 'missing'} — manual review required.`,
+    }
+  }
+  return { ok: true }
+}
+
+// Retire a member's D1 grant rows for one store product. Called ONLY
+// after backend revocation is verified — grants mirror backend truth.
+const revokeProductGrants = async (
+  env: Env, memberId: string, productId: string, actor?: { id?: string; name?: string }
+): Promise<number> => {
+  const actorName = actor?.name || actor?.id || null
+  const grantRows = await env.DB.prepare(
+    'SELECT id FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0'
+  ).bind(memberId, productId).all<any>()
+  let n = 0
+  for (const g of grantRows.results || []) {
+    await env.DB.prepare('UPDATE grants SET revoked = 1, removed_by = ?, removed_at = unixepoch() WHERE id = ?')
+      .bind(actorName, g.id).run()
+      .then(() => { n++ })
+      .catch(() => {})
+  }
+  return n
 }
 
 // Revoke ONE specific backend subscription (by serialized sub.id) for a
@@ -387,56 +424,37 @@ export const revokeSelectedBackendSub = async (
   }
   if (sub.status === 'revoked') return { ok: false, error: 'Selected subscription is already revoked' }
 
-  // Exact-ID revocation — the backend targets this subdocument _id only;
-  // sibling subs (same or other products) cannot be affected.
-  let res: any
-  try {
-    res = await revokeSubscriptionById(env, opts.memberId, String(sub.id))
-  } catch (e) {
-    return { ok: false, error: `Backend revoke call failed: ${e instanceof Error ? e.message : e}` }
-  }
-  if (res.status === 404) {
-    return { ok: false, error: 'Backend reports this subscription no longer exists (stale selection) — run /removeaccess again.' }
-  }
-  if (!(res.ok && res.json?.ok)) {
-    return { ok: false, error: `Backend rejected revocation: HTTP ${res.status} ${(res.json?.error || res.raw || '').slice(0, 200)}` }
-  }
-
-  // Verify against live backend state — the EXACT selected sub id must
-  // now be revoked. Never report success without this check.
-  const { customer: after } = await getCustomer(env, opts.memberId)
-  const afterSubs: any[] = Array.isArray(after?.subscriptions) ? after.subscriptions : []
-  const afterSub = afterSubs.find((s: any) => String(s?.id) === String(sub.id))
-  if (afterSub?.status !== 'revoked') {
-    return {
-      ok: false,
-      wrongTarget: true,
-      error: `Backend accepted the revoke but "${sub.typeName || 'the selected subscription'}" still shows as ${afterSub?.status || 'missing'} — manual review required.`,
+  // Shared-subscription guard: when this is the LAST live sub for the
+  // product, revoking it ends all backend access for the product — refuse
+  // if a paid order NOT covered by this member's product grants still
+  // depends on the shared subscription.
+  const liveForProduct = allSubs.filter((s: any) =>
+    s?.product === backendProduct && s?.status !== 'revoked')
+  if (liveForProduct.length === 1) {
+    const covered = await coveredOrderIds(env, opts.memberId, opts.productId)
+    if (await uncoveredPaidPurchaseExists(env, opts.memberId, backendProduct, covered)) {
+      return { ok: false, shared: true, error: SHARED_SUB_ERROR(backendProduct) }
     }
   }
 
-  // Selected sub confirmed revoked. D1 grants represent product-level
-  // access: only retire them when NO live subscription remains for this
-  // backend product — otherwise unrelated access must stay untouched.
+  const r = await revokeSubVerified(env, opts.memberId, sub)
+  if (!r.ok) return { ok: false, wrongTarget: r.wrongTarget, error: r.error }
+
+  // Re-fetch to count remaining live subs for this product.
+  const { customer: after } = await getCustomer(env, opts.memberId)
+  const afterSubs: any[] = Array.isArray(after?.subscriptions) ? after.subscriptions : []
   const liveRemaining = afterSubs.filter((s: any) =>
     s?.product === backendProduct && ['active', 'pending'].includes(String(s?.status || ''))
   ).length
 
+  // Selected sub confirmed revoked. D1 grants represent product-level
+  // access: only retire them when NO live subscription remains for this
+  // backend product — otherwise unrelated access must stay untouched.
   let grantsRevoked = 0
   if (liveRemaining === 0) {
-    // Retire the product's D1 grant records — the role itself is reconciled
-    // authoritatively by resyncRoleForMember below (backend + remaining
-    // grants), so no per-grant Discord call is needed here.
-    const actorName = opts.actor?.name || opts.actor?.id || null
-    const grantRows = await env.DB.prepare(
-      'SELECT id FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0'
-    ).bind(opts.memberId, opts.productId).all<any>()
-    for (const g of grantRows.results || []) {
-      await env.DB.prepare('UPDATE grants SET revoked = 1, removed_by = ?, removed_at = unixepoch() WHERE id = ?')
-        .bind(actorName, g.id).run()
-        .then(() => { grantsRevoked++ })
-        .catch(() => {})
-    }
+    // The role itself is reconciled authoritatively by resyncRoleForMember
+    // below (backend + remaining grants), so no per-grant Discord call.
+    grantsRevoked = await revokeProductGrants(env, opts.memberId, opts.productId, opts.actor)
   }
   await resyncRoleForMember(env, opts.memberId)
 
@@ -452,19 +470,21 @@ export const revokeSelectedBackendSub = async (
 }
 
 // ---------- /removeaccess: revoke a member's backend access for ONE
-// store product. The backend keeps ONE shared subscription per
-// (Discord user, backend product) — identical to the order-revoke
-// model — so the same shared-purchase guard applies: if another paid,
-// fulfilled order still depends on that product's subscription we refuse
-// and report it, never silently breaking paid access.
+// store product. Every live backend subscription for the resolved
+// product is revoked by its EXACT subdocument id via
+// POST /bot/customers/:discordId/subscriptions/:subId/revoke — never the
+// purchase-level refund webhook, which picks a target by typeName and
+// can hit the wrong subscription. Access revocation only: no
+// PurchaseTransaction is touched, so no financial refund can occur.
 //
-// Purchase references are collected from the member's grants for this
-// product: grants.license_external_id (giveaccess) plus
-// order_items.external_id/_u{n} via grants.order_id. Refund calls are
-// idempotent on the backend.
+// Shared-subscription protection: the backend keeps ONE shared
+// subscription per (Discord user, product). Purchases covered by this
+// member's product grants are being removed together; if ANOTHER paid,
+// fulfilled, uncovered order still depends on the shared subscription we
+// refuse and report it — never silently break paid access.
 export const revokeBackendProductAccess = async (
   env: Env,
-  opts: { memberId: string; productId: string; productName?: string | null }
+  opts: { memberId: string; productId: string; productName?: string | null; actor?: { id?: string; name?: string } }
 ): Promise<any> => {
   if (!licenseConfigured(env)) return { ok: true, skipped: 'backend not configured' }
   const backendProduct = await resolveBackendProduct(env, {
@@ -476,52 +496,35 @@ export const revokeBackendProductAccess = async (
   const { customer } = await getCustomer(env, opts.memberId)
   const liveSubs: any[] = (Array.isArray(customer?.subscriptions) ? customer.subscriptions : [])
     .filter((s: any) => s?.product === backendProduct && s?.status !== 'revoked')
-  if (!liveSubs.length) return { ok: true, revoked: 0, note: 'no live backend subscription' }
+  if (!liveSubs.length) return { ok: true, revoked: 0, note: 'no live backend subscription', product: backendProduct }
 
-  // Shared-subscription guard: another paid+fulfilled order item for the
-  // same member that resolves to the same backend product keeps the sub alive.
-  if (await paidOrderUsesBackendProduct(env, opts.memberId, backendProduct)) {
+  // Shared-subscription guard — see coveredOrderIds/uncoveredPaidPurchaseExists.
+  const covered = await coveredOrderIds(env, opts.memberId, opts.productId)
+  if (await uncoveredPaidPurchaseExists(env, opts.memberId, backendProduct, covered)) {
+    return { ok: false, shared: true, error: SHARED_SUB_ERROR(backendProduct) }
+  }
+
+  // Revoke EVERY live sub for this product by exact id, verifying each
+  // against live backend state. Partial failures are reported, never
+  // hidden — the caller keeps D1 state untouched unless all went through.
+  const revokedSubs: any[] = []
+  const failures: string[] = []
+  for (const sub of liveSubs) {
+    const r = await revokeSubVerified(env, opts.memberId, sub)
+    if (r.ok) revokedSubs.push({ id: String(sub.id), typeName: sub.typeName || null })
+    else failures.push(`${sub.typeName || 'subscription'}: ${r.error}`)
+  }
+
+  if (failures.length) {
     return {
       ok: false,
-      shared: true,
-      error: `Backend keeps one shared "${backendProduct}" subscription — a paid order still uses it. Revoke via order cancellation or resolve manually.`,
+      product: backendProduct,
+      revoked: revokedSubs.length,
+      failed: failures.length,
+      revokedSubs,
+      error: failures[0],
+      errors: failures.slice(0, 5),
     }
   }
-
-  const refs = await collectProductPurchaseRefs(env, opts.memberId, opts.productId, opts.productName)
-  const externalIds = [...new Set(refs.map(r => r.externalId))]
-
-  if (!externalIds.length) {
-    return {
-      ok: false,
-      error: `Backend has a live "${backendProduct}" subscription but no purchase reference was found for this access — manual backend revocation required.`,
-    }
-  }
-
-  const errors: string[] = []
-  let revoked = 0
-  for (const externalId of externalIds) {
-    let res: any
-    try {
-      res = await signedWebhookPost(env, '/webhooks/refund', {
-        externalId,
-        action: 'revoke',
-        reason: 'admin_removeaccess',
-        provider: 'spofex',
-      })
-    } catch (e) {
-      errors.push(`${externalId}: ${e instanceof Error ? e.message : e}`)
-      continue
-    }
-    // 200 = revoked/duplicate (idempotent); 404 = no such purchase tx —
-    // the sub may have come from a different reference, keep going.
-    if (res.status === 200 && res.json?.ok) { revoked++; continue }
-    if (res.status === 404) continue
-    errors.push(`${externalId}: HTTP ${res.status} ${(res.json?.error || res.json?.message || res.raw || '').slice(0, 160)}`)
-  }
-
-  if (errors.length) {
-    return { ok: false, revoked, errors: errors.slice(0, 5), error: errors[0] }
-  }
-  return { ok: true, revoked, product: backendProduct }
+  return { ok: true, revoked: revokedSubs.length, revokedSubs, product: backendProduct }
 }

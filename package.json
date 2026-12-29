@@ -8,6 +8,7 @@
     "dev:worker": "npm run build && wrangler dev",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --import ./test/setup.mjs --test test/",
     "preview": "vite preview"
   },
   "dependencies": {
