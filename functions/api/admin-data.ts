@@ -113,6 +113,11 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       }
       if (op === 'restore') {
         await env.DB.prepare('UPDATE products SET visible = 1, updated_at = unixepoch() WHERE id = ?').bind(id).run()
+        await env.DB.prepare('UPDATE plans SET visible = 1, updated_at = unixepoch() WHERE product_id = ?').bind(id).run()
+        await postAudit(env, {
+          action: 'Product restored (admin panel)', actor: 'Admin panel', result: 'ok',
+          fields: { Product: id },
+        })
         return json({ success: true })
       }
       if (op === 'delete') {
@@ -128,11 +133,19 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
           await env.DB.prepare('DELETE FROM codes WHERE product_id = ?').bind(id).run()
           await env.DB.prepare('DELETE FROM plans WHERE product_id = ?').bind(id).run()
           await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run()
+          await postAudit(env, {
+            action: 'Product permanently deleted (admin panel)', actor: 'Admin panel', result: 'ok',
+            fields: { Product: id },
+          })
           return json({ success: true, deleted: true })
         }
         // Has history → hide from store but keep the row
         await env.DB.prepare('UPDATE products SET visible = 0, updated_at = unixepoch() WHERE id = ?').bind(id).run()
         await env.DB.prepare('UPDATE plans SET visible = 0 WHERE product_id = ?').bind(id).run()
+        await postAudit(env, {
+          action: 'Product hidden — has order/grant history (admin panel)', actor: 'Admin panel', result: 'ok',
+          fields: { Product: id, References: refs?.c ?? 0 },
+        })
         return json({ success: true, hidden: true })
       }
       return json({ error: 'Unknown action' }, 400)

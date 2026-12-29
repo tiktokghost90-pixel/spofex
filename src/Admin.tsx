@@ -5,7 +5,7 @@ import {
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
   adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminSettings, adminSaveSettings,
-  adminCoupons, adminCouponAction, adminLicenseCatalog,
+  adminCoupons, adminCouponAction, adminLicenseCatalog, mapAdminProduct,
   type Product,
 } from './data/store'
 
@@ -22,6 +22,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [botStatus, setBotStatus] = useState<any>(null)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'ended' | 'revoked'>('all')
+  const [productFilter, setProductFilter] = useState<'all' | 'active' | 'hidden'>('all')
   const [newCouponCode, setNewCouponCode] = useState('')
   const [newCouponDiscount, setNewCouponDiscount] = useState('')
   const [licenseCatalog, setLicenseCatalog] = useState<{ id: string; types: number }[]>([])
@@ -33,11 +34,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
         adminLicenseCatalog().catch(() => ({ products: [] })),
       ])
       setLicenseCatalog(lc.products || [])
-      setProductsState((p.products || []).map((x: any) => ({
-        id: x.id, name: x.name, about: x.about, image: x.image,
-        license_product: x.license_product || null,
-        plans: (x.plans || []).map((pl: any) => ({ id: pl.id, label: pl.label, value: pl.value, price: pl.price, stock: pl.stock, visible: pl.visible })),
-      })))
+      setProductsState((p.products || []).map(mapAdminProduct))
       setSettingsState(s.settings || {})
       setBotStatus(s.bot_status || null)
       setOrders(o.orders || [])
@@ -431,8 +428,20 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
             </form>
             
             <div className="space-y-4">
-              <h2 className="text-xl font-bold">Products ({products.length})</h2>
-              {products.map((p) => (
+              <div className="flex items-center justify-between flex-wrap gap-3">
+                <h2 className="text-xl font-bold">Products ({products.filter((p) => productFilter === 'all' || (productFilter === 'hidden') === (p.visible === 0)).length})</h2>
+                <div className="flex gap-2">
+                  {(['all', 'active', 'hidden'] as const).map((f) => (
+                    <button key={f} type="button" onClick={() => setProductFilter(f)}
+                      className={`text-xs px-3 py-1.5 rounded-lg border border-[var(--border)] ${productFilter === f ? 'bg-[var(--accent,#6366f1)] text-white' : 'muted hover:text-white'}`}>
+                      {f === 'all' ? 'All' : f === 'active' ? 'Active' : 'Hidden'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {products
+                .filter((p) => productFilter === 'all' || (productFilter === 'hidden') === (p.visible === 0))
+                .map((p) => (
                 <form key={p.id} onSubmit={editProduct} className={`panel p-5 space-y-4 ${p.visible === 0 ? 'opacity-60' : ''}`}>
                   <div className="flex justify-between items-start">
                     <div className="flex items-center gap-3">

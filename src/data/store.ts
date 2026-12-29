@@ -42,6 +42,22 @@ const mapProduct = (p: any): Product => ({
   plans: (p.plans || []).map(mapPlan),
 })
 
+// Admin product mapping — MUST preserve `visible`/`sort_order` or hidden
+// (soft-deleted) products render as active in the Admin Panel.
+export const mapAdminProduct = (x: any): Product => ({
+  id: x.id,
+  name: x.name,
+  about: x.about,
+  image: x.image,
+  license_product: x.license_product || null,
+  visible: x.visible,
+  sort_order: x.sort_order,
+  plans: (x.plans || []).map((pl: any) => ({
+    id: pl.id, label: pl.label, value: pl.value, price: pl.price,
+    stock: pl.stock, visible: pl.visible,
+  })),
+})
+
 // ---------- Public API ----------
 
 export const fetchProducts = async (): Promise<Product[]> => {
