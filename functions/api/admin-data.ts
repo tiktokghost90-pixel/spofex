@@ -3,7 +3,7 @@ import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, create
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled, cancelPaidOrder } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
 import { retryBackendRevoke, processBackendRevokes } from './license/revoke'
-import { backendProductCatalog, isSupportedLicenseProduct, licenseConfigured } from './license/client'
+import { backendProductCatalog, isSupportedLicenseProduct, licenseConfigured, VALID_BACKEND_PRODUCTS } from './license/client'
 
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
@@ -143,13 +143,23 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
     // discovered live from GET /bot/types (distinct `product` values).
     if (action === 'license_catalog' && method === 'GET') {
       if (!licenseConfigured(env)) {
-        return json({ error: 'License backend is not configured' }, 503)
+        return json({
+          products: VALID_BACKEND_PRODUCTS.map(id => ({ id, types: 0 })),
+          source: 'fallback',
+          warning: 'License backend is not configured — showing supported products',
+        })
       }
       try {
         const catalog = await backendProductCatalog(env)
         return json({ products: catalog, source: 'backend' })
       } catch (e: any) {
-        return json({ error: `License catalog unavailable: ${e?.message || 'backend error'}` }, 502)
+        // Backend unreachable — still offer the known license products so
+        // the selector stays usable; server-side validation still applies.
+        return json({
+          products: VALID_BACKEND_PRODUCTS.map(id => ({ id, types: 0 })),
+          source: 'fallback',
+          warning: `Live catalog unavailable (${e?.message || 'backend error'}) — showing supported products`,
+        })
       }
     }
 

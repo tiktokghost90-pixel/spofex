@@ -82,6 +82,7 @@ export const buildLicenseCard = async (env: Env, discordId: string, opts?: { inc
   } catch { /* status lookup is best-effort */ }
 
   if (opts?.label) lines.push(`**${opts.label}**`, '')
+  lines.push(`👤 Discord ID: \`${discordId}\``)
   lines.push(`🔑 Key: \`${keyPreview || 'hidden'}\``)
   if (hwidBound) lines.push('🖥️ HWID-bound')
   // Explicit key-level state — only claim "Active" when the backend key

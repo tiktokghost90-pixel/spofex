@@ -3,6 +3,7 @@ import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrd
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard } from './licensecard'
+import { licenseConfigured, getCustomer, resolveBackendProduct } from '../license/client'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -36,9 +37,58 @@ const verifySignature = async (env: Env, signature: string, timestamp: string, r
 const json = (body: any, status = 200) =>
   Response.json(body, { status, headers: { 'content-type': 'application/json' } })
 
+// ---------- Consistent embed styling ----------
+// Every plain-text bot response is wrapped in a SpoFex embed: color is
+// derived from the leading status emoji, first line becomes the title
+// (when the message has a body), footer + timestamp are automatic.
+// Messages that already carry `embeds` pass through untouched.
+const EMBED_COLORS = {
+  success: 0x3ba55d,
+  error: 0xed4245,
+  warning: 0xfee75c,
+  info: 0x5865f2,
+  neutral: 0x1e1f22,
+}
+
+const embedKind = (content: string): keyof typeof EMBED_COLORS => {
+  const c = content.trimStart()
+  const cp = c.codePointAt(0) || 0
+  if (/\bfailed\b|\berror\b/i.test(c.slice(0, 60))) return 'error'
+  if (cp === 0x26d4 || cp === 0x274c) return 'error' // ⛔ ❌
+  if (cp === 0x26a0 || cp === 0x1f6ab) return 'warning' // ⚠️ 🚫
+  if (cp === 0x2705 || cp === 0x1f389 || cp === 0x1f381) return 'success' // ✅ 🎉 🎁
+  if ([0x2139, 0x1f511, 0x1f4e8, 0x1f5a5, 0x1f512].includes(cp)) return 'info' // ℹ️🔑📨🖥️🔒
+  return 'neutral'
+}
+
+// content -> Discord embed object. Keeps ALL text (markdown preserved).
+const asEmbed = (content: string): any => {
+  const text = String(content || '').slice(0, 3900)
+  const nl = text.indexOf('\n')
+  const firstLine = nl === -1 ? text : text.slice(0, nl)
+  const rest = nl === -1 ? '' : text.slice(nl + 1)
+  const singleLine = !rest.trim()
+  return {
+    title: singleLine ? 'SpoFex' : firstLine.replace(/^[*_`#>\s]+|[*_`#>\s]+$/g, '').slice(0, 256) || 'SpoFex',
+    description: singleLine ? text : (rest.trim() || firstLine).slice(0, 3900),
+    color: EMBED_COLORS[embedKind(text)],
+    footer: { text: 'SpoFex' },
+    timestamp: new Date().toISOString(),
+  }
+}
+
+// Wrap a response/edit body: `content` strings become embeds; bodies that
+// already use `embeds` (order cards etc.) are returned unchanged.
+const withEmbeds = (body: any) => {
+  if (!body || typeof body !== 'object') return body
+  if (body.embeds || body.content == null) return body
+  const { content, ...rest } = body
+  return { ...rest, embeds: [asEmbed(content)] }
+}
+
 const reply = (content: string, ephemeral = true, extra: any = {}) => json({
   type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
-  data: { content, ephemeral, ...extra },
+  data: withEmbeds({ content, flags: ephemeral ? 64 : undefined, ...extra }),
 })
 
 // ---------- Deferred-response helpers ----------
@@ -56,14 +106,14 @@ const whAppId = (interaction: any, env: Env) => interaction.application_id || ap
 const editOriginal = (env: Env, app: string, token: string, body: any) =>
   discordFetch(env, `/webhooks/${app}/${token}/messages/@original`, {
     method: 'PATCH',
-    body: JSON.stringify(body),
+    body: JSON.stringify(withEmbeds(body)),
   })
 
 // Ephemeral follow-up visible only to the user who clicked/ran the command
 const followup = (env: Env, app: string, token: string, content: string) =>
   discordFetch(env, `/webhooks/${app}/${token}`, {
     method: 'POST',
-    body: JSON.stringify({ content, flags: 64 }),
+    body: JSON.stringify(withEmbeds({ content, flags: 64 })),
   })
 
 const safeFollowup = async (env: Env, app: string, token: string, content: string) => {
@@ -71,7 +121,7 @@ const safeFollowup = async (env: Env, app: string, token: string, content: strin
 }
 
 const safeEditOriginal = async (env: Env, app: string, token: string, content: string) => {
-  try { await editOriginal(env, app, token, { content, components: [] }) } catch (e) { console.error('Edit original failed:', e) }
+  try { await editOriginal(env, app, token, withEmbeds({ content, components: [] })) } catch (e) { console.error('Edit original failed:', e) }
 }
 
 // Check the clicking user has the admin role in this guild
@@ -459,7 +509,21 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         const productId = rest.join(':')
         const actor = { id: userId, name: interaction.member?.user?.username || interaction.member?.user?.global_name || userId }
         const result = await endProductAccess(env, memberId, productId, actor)
-        await safeEditOriginal(env, app, token, `✅ Removed **${result.count}** subscription(s) for <@${memberId}>. The role is removed only if no other active grant needs it.`)
+        if (!result.ok) {
+          await safeEditOriginal(env, app, token,
+            `⚠️ Removed **${result.count}** D1 grant(s), but backend revocation failed: ${result.backend?.error || 'unknown'} — access may still be active. Resolve manually.`)
+          return
+        }
+        const b = result.backend || {}
+        const backendNote = b.skipped
+          ? ''
+          : b.shared
+            ? `\n⚠️ Backend: ${b.error}`
+            : b.ok
+              ? `\nBackend: ✅ revoked ${b.revoked ?? 0} purchase reference(s)${b.note ? ` (${b.note})` : ''}`
+              : `\n⚠️ Backend: ${b.error || 'revocation incomplete'}`
+        await safeEditOriginal(env, app, token,
+          `✅ Removed **${result.count}** subscription(s) for <@${memberId}>.${backendNote}\nThe role now reflects remaining grants + backend state.`)
       } catch (e) {
         console.error('ra_confirm failed:', e)
         await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
@@ -631,7 +695,7 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
     // background, then edit the reply with the full outcome.
     const response = json({
       type: 4,
-      data: { content: `${baseMsg}\n_Role + license processing..._`, flags: 64 },
+      data: withEmbeds({ content: `${baseMsg}\n_Role + license processing..._`, flags: 64 }),
     })
 
     const finish = async () => {
@@ -762,7 +826,7 @@ const handleCheckAccess = async (env: Env, interaction: any) => {
     }
     chunks.push(cur)
 
-    const res = json({ type: 4, data: { content: chunks[0].slice(0, 2000), flags: 64 } })
+    const res = json({ type: 4, data: withEmbeds({ content: chunks[0].slice(0, 2000), flags: 64 }) })
     if (chunks.length > 1) {
       const app = whAppId(interaction, env)
       const token = interaction.token
@@ -799,14 +863,27 @@ const handleRemoveAccess = async (env: Env, interaction: any) => {
       'SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND product_id = ? AND revoked = 0'
     ).bind(memberId, productId).first()
 
-    if (!(count?.c > 0)) {
+    // Backend may still hold a live subscription even when D1 grants are
+    // gone (e.g. a previous removal only touched D1) — count it too so the
+    // admin can actually finish the removal.
+    let backendLive = 0
+    if (licenseConfigured(env)) {
+      try {
+        const { customer } = await getCustomer(env, memberId)
+        const bp = await resolveBackendProduct(env, { productId, productName: product?.name })
+        backendLive = (Array.isArray(customer?.subscriptions) ? customer.subscriptions : [])
+          .filter((s: any) => s?.product === bp && s?.status !== 'revoked').length
+      } catch { /* backend unreachable — D1 count still applies */ }
+    }
+
+    if (!(count?.c > 0) && !backendLive) {
       return reply(`ℹ️ <@${memberId}> has no subscriptions for **${product?.name || productId}**.`)
     }
 
     return json({
       type: 4,
-      data: {
-        content: `Remove <@${memberId}>'s access to **${product?.name || productId}**? This ends **${count.c}** subscription(s). The role is removed only if no other active grant needs it.`,
+      data: withEmbeds({
+        content: `Remove <@${memberId}>'s access to **${product?.name || productId}**? This ends **${count.c}** D1 subscription(s)${backendLive ? ` and revokes ${backendLive} backend subscription(s)` : ''}. The role is removed only if no other active access needs it.`,
         flags: 64,
         components: [{
           type: 1,
@@ -815,7 +892,7 @@ const handleRemoveAccess = async (env: Env, interaction: any) => {
             { type: 2, style: 2, label: 'Cancel', custom_id: `ra_dismiss:${memberId}:${productId}` },
           ],
         }],
-      },
+      }),
     })
   } catch (e) {
     console.error('/removeaccess failed:', e)
@@ -835,7 +912,7 @@ const handleGrants = async (env: Env, interaction: any) => {
     const view = await buildGrantsView(env, 0)
     return json({
       type: 4,
-      data: { content: view.content, components: view.components, flags: 64 },
+      data: withEmbeds({ content: view.content, components: view.components, flags: 64 }),
     })
   } catch (e) {
     console.error('/grants failed:', e)
@@ -1046,8 +1123,8 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
   return deferred
 }
 
-// /lookup — admin-only view of ANOTHER member's license. Never includes
-// plaintext: admins see status + key preview only.
+// /lookup — admin-only view of ANOTHER member's license. Admins see the
+// full plaintext key + Discord ID; customer-facing paths never do.
 const handleLookup = async (env: Env, interaction: any) => {
   const guildId = interaction.guild_id
   const userId = interaction.member?.user?.id
@@ -1059,8 +1136,10 @@ const handleLookup = async (env: Env, interaction: any) => {
     const userOpt = (interaction.data?.options || []).find((o: any) => o.name === 'user')
     const memberId = userOpt?.user?.id || userOpt?.value
     if (!memberId) return reply('Missing user.')
-    const card = await buildLicenseCard(env, memberId, { includeKey: false, label: `Lookup: <@${memberId}>` })
-    return json({ type: 4, data: { content: card.content.slice(0, 2000), flags: 64 } })
+    // Admin-only command — the full plaintext key IS revealed here (never
+    // for customer-facing paths, which keep includeKey=false).
+    const card = await buildLicenseCard(env, memberId, { includeKey: true, label: `Lookup: <@${memberId}>` })
+    return json({ type: 4, data: withEmbeds({ content: card.content.slice(0, 2000), flags: 64 }) })
   } catch (e) {
     console.error('/lookup failed:', e)
     return reply('Something went wrong.')

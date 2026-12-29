@@ -182,17 +182,17 @@ const recomputeOrderStatus = async (env: Env, orderId: string) => {
 
 // Reconcile the shared Discord role against ACTUAL backend state plus
 // remaining D1 grants. Never trusts stale grant rows alone.
-const resyncRole = async (env: Env, order: any) => {
-  if (!licenseConfigured(env) || !order.discord_member_id) return
+export const resyncRoleForMember = async (env: Env, discordId: string) => {
+  if (!licenseConfigured(env) || !discordId) return
   try {
-    const { customer } = await getCustomer(env, String(order.discord_member_id))
+    const { customer } = await getCustomer(env, discordId)
     const s = await getDiscordSettings(env)
     const backendKeeps = backendEligible(customer)
     const stillNeeded: any = await env.DB.prepare(
       `SELECT COUNT(*) as c FROM grants WHERE member_id = ? AND role_id = ? AND revoked = 0 AND disabled = 0 AND expires_at > ?`
-    ).bind(String(order.discord_member_id), s.subscriptionRoleId, Math.floor(Date.now() / 1000)).first()
+    ).bind(discordId, s.subscriptionRoleId, Math.floor(Date.now() / 1000)).first()
     if (s.guildId && s.subscriptionRoleId) {
-      const path = `/guilds/${s.guildId}/members/${order.discord_member_id}/roles/${s.subscriptionRoleId}`
+      const path = `/guilds/${s.guildId}/members/${discordId}/roles/${s.subscriptionRoleId}`
       if (backendKeeps || (stillNeeded?.c > 0)) {
         await discordFetch(env, path, { method: 'PUT' })
       } else {
@@ -200,8 +200,12 @@ const resyncRole = async (env: Env, order: any) => {
       }
     }
   } catch (e) {
-    console.error('Role resync after revoke failed:', e)
+    console.error('Role resync failed:', e)
   }
+}
+
+const resyncRole = async (env: Env, order: any) => {
+  await resyncRoleForMember(env, String(order.discord_member_id || ''))
 }
 
 // Entries point: mark candidate items pending, evaluate + revoke each,
@@ -285,4 +289,110 @@ export const retryBackendRevoke = async (env: Env, orderId: string) => {
     return { ok: false, error: `Order is ${order.status} — revocation only applies to cancelled/refunded orders` }
   }
   return processBackendRevokes(env, orderId)
+}
+
+// ---------- /removeaccess: revoke a member's backend access for ONE
+// store product. The backend keeps ONE shared subscription per
+// (Discord user, backend product) — identical to the order-revoke
+// model — so the same shared-purchase guard applies: if another paid,
+// fulfilled order still depends on that product's subscription we refuse
+// and report it, never silently breaking paid access.
+//
+// Purchase references are collected from the member's grants for this
+// product: grants.license_external_id (giveaccess) plus
+// order_items.external_id/_u{n} via grants.order_id. Refund calls are
+// idempotent on the backend.
+export const revokeBackendProductAccess = async (
+  env: Env,
+  opts: { memberId: string; productId: string; productName?: string | null }
+): Promise<any> => {
+  if (!licenseConfigured(env)) return { ok: true, skipped: 'backend not configured' }
+  const backendProduct = await resolveBackendProduct(env, {
+    productId: opts.productId,
+    productName: opts.productName,
+  })
+  if (!backendProduct) return { ok: true, skipped: 'no license mapping' }
+
+  const { customer } = await getCustomer(env, opts.memberId)
+  const liveSubs: any[] = (Array.isArray(customer?.subscriptions) ? customer.subscriptions : [])
+    .filter((s: any) => s?.product === backendProduct && s?.status !== 'revoked')
+  if (!liveSubs.length) return { ok: true, revoked: 0, note: 'no live backend subscription' }
+
+  // Shared-subscription guard: another paid+fulfilled order item for the
+  // same member that resolves to the same backend product keeps the sub alive.
+  const otherRows = await env.DB.prepare(
+    `SELECT oi.product_id, oi.product_name FROM order_items oi
+     JOIN orders o ON oi.order_id = o.id
+     WHERE o.discord_member_id = ? AND o.status = 'paid'
+       AND oi.fulfillment_status = 'fulfilled'`
+  ).bind(opts.memberId).all<any>()
+  for (const r of otherRows.results || []) {
+    const bp = await resolveBackendProduct(env, { productId: r.product_id, productName: r.product_name })
+    if (bp === backendProduct) {
+      return {
+        ok: false,
+        shared: true,
+        error: `Backend keeps one shared "${backendProduct}" subscription — a paid order still uses it. Revoke via order cancellation or resolve manually.`,
+      }
+    }
+  }
+
+  // Collect purchase externalIds from this member's grants for the product.
+  const grants = await env.DB.prepare(
+    'SELECT id, order_id, license_external_id FROM grants WHERE member_id = ? AND product_id = ?'
+  ).bind(opts.memberId, opts.productId).all<any>()
+
+  const externalIds = new Set<string>()
+  for (const g of grants.results || []) {
+    if (g.license_external_id) externalIds.add(String(g.license_external_id))
+    if (g.order_id) {
+      // Only items of THIS product — an order may contain other products
+      // whose purchase references must not be revoked here.
+      const ord: any = await env.DB.prepare('SELECT short_id FROM orders WHERE id = ?').bind(g.order_id).first()
+      const items = await env.DB.prepare(
+        `SELECT id, quantity, external_id FROM order_items
+         WHERE order_id = ? AND (product_id = ? OR product_name = ?)`
+      ).bind(g.order_id, opts.productId, opts.productName || '').all<any>()
+      const baseTag = ord?.short_id || String(g.order_id).slice(0, 8)
+      for (const it of items.results || []) {
+        const qty = Math.max(1, Math.floor(Number(it.quantity) || 1))
+        const base = it.external_id || `order_${baseTag}_item_${it.id}`
+        for (let u = 0; u < qty; u++) externalIds.add(u === 0 ? base : `${base}_u${u}`)
+      }
+    }
+  }
+
+  if (!externalIds.size) {
+    return {
+      ok: false,
+      error: `Backend has a live "${backendProduct}" subscription but no purchase reference was found for this access — manual backend revocation required.`,
+    }
+  }
+
+  const errors: string[] = []
+  let revoked = 0
+  for (const externalId of externalIds) {
+    let res: any
+    try {
+      res = await signedWebhookPost(env, '/webhooks/refund', {
+        externalId,
+        action: 'revoke',
+        reason: 'admin_removeaccess',
+        provider: 'spofex',
+      })
+    } catch (e) {
+      errors.push(`${externalId}: ${e instanceof Error ? e.message : e}`)
+      continue
+    }
+    // 200 = revoked/duplicate (idempotent); 404 = no such purchase tx —
+    // the sub may have come from a different reference, keep going.
+    if (res.status === 200 && res.json?.ok) { revoked++; continue }
+    if (res.status === 404) continue
+    errors.push(`${externalId}: HTTP ${res.status} ${(res.json?.error || res.json?.message || res.raw || '').slice(0, 160)}`)
+  }
+
+  if (errors.length) {
+    return { ok: false, revoked, errors: errors.slice(0, 5), error: errors[0] }
+  }
+  return { ok: true, revoked, product: backendProduct }
 }
