@@ -480,3 +480,206 @@ export const retryDelivery = async (env: Env, orderId: string) => {
   }
   return deliverOrderDM(env, order)
 }
+
+// ---------- Admin manual grant (/giveaccess) ----------
+// Uses the SAME backend purchase webhook as orders: one reusable key per
+// Discord customer, shared extension rules, backend as source of truth.
+// Idempotency: the D1 grant row carries license_status + a deterministic
+// externalId (giveaccess_{grantId}_{expiresAt}) — a retried step replays
+// the same externalId and the backend dedupes it; a genuinely new grant
+// (new row or changed expiry) gets a new externalId and extends properly.
+
+// One signed purchase call for a manual grant. Returns normalized result.
+const grantPurchaseCall = async (env: Env, opts: {
+  externalId: string; discordId: string; discordUsername?: string;
+  productName: string; planLabel: string; planId: number;
+}): Promise<any> => {
+  const spec = await buildSubscriptionSpec(env, {
+    product_name: opts.productName,
+    plan_label: opts.planLabel,
+    plan_id: opts.planId,
+  })
+  if (!spec.ok) {
+    return { ok: false, permanent: !!spec.permanent, error: String(spec.error) }
+  }
+
+  const payload: any = {
+    externalId: opts.externalId,
+    discordId: opts.discordId,
+    product: spec.product,
+    provider: 'spofex',
+    amount: 0,
+    currency: 'USD',
+    discordUsername: opts.discordUsername || undefined,
+    ...spec.spec,
+  }
+
+  let res: any
+  try {
+    res = await signedWebhookPost(env, '/webhooks/purchase', payload)
+  } catch (e) {
+    return { ok: false, retryable: true, error: `Network error: ${e instanceof Error ? e.message : e}` }
+  }
+
+  // 201 — accepted (new_key or extended). key may be null for repeat
+  // customers without escrow — recover via ensure-key + reveal.
+  if (res.status === 201 && res.json?.ok) {
+    let key: string | null = res.json.key ? String(res.json.key) : null
+    let keyId: string | null = null
+    if (!key) {
+      const rec = await recoverCustomerKey(env, opts.discordId)
+      key = rec.key
+      keyId = rec.keyId
+    }
+    return {
+      ok: true,
+      kind: String(res.json.kind || ''),
+      key,
+      keyId,
+      keyPreview: res.json.keyPreview || null,
+      subscription: res.json.subscription || null,
+      duplicate: false,
+    }
+  }
+
+  // 200 duplicate — same externalId already processed; recover the key so
+  // the DM/admin report still reflect reality.
+  if (res.status === 200 && res.json?.duplicate) {
+    const rec = await recoverCustomerKey(env, opts.discordId)
+    return {
+      ok: true,
+      kind: String(res.json.kind || 'extended'),
+      key: rec.key,
+      keyId: rec.keyId,
+      keyPreview: res.json.keyPreview || null,
+      subscription: null,
+      duplicate: true,
+    }
+  }
+
+  const errMsg = `HTTP ${res.status}: ${(res.json?.message || res.json?.error || res.raw || '').slice(0, 300)}`
+  const permanent = [400, 401, 403, 404, 422].includes(res.status)
+  return { ok: false, permanent, retryable: !permanent, error: errMsg }
+}
+
+// DM the granted customer — mirrors the purchase DM style. If the
+// plaintext key is unavailable (no escrow), point them at the License
+// Center panel instead of ever sending null/undefined.
+const sendGrantDM = async (env: Env, discordId: string, opts: {
+  productName: string; planLabel: string; key: string | null;
+  subscription: any;
+}) => {
+  const typeName = String(opts.subscription?.typeName || opts.planLabel || 'Subscription')
+  let detail = ''
+  if (opts.subscription?.lifetime) detail = ' · never expires'
+  else if (opts.subscription?.expiresAt) {
+    const ts = Math.floor(new Date(opts.subscription.expiresAt).getTime() / 1000)
+    if (Number.isFinite(ts)) detail = ` · ends <t:${ts}:F> (<t:${ts}:R>)`
+  }
+  const st = String(opts.subscription?.status || '')
+  if (st && !['active', 'pending'].includes(st)) detail += ` · status: ${st}`
+
+  const lines: string[] = [
+    `🎁 **Access granted — ${opts.productName}**`,
+    '',
+    `• **${opts.productName} — ${typeName}**${detail}`,
+  ]
+  if (opts.key) {
+    lines.push(`  \`${opts.key}\``)
+  } else {
+    lines.push('  _Your license key is waiting in the License Center — click **My License** there to view it._')
+  }
+  lines.push('', 'Activate it in the launcher with your license key or Discord account. Keep this key private.')
+  return sendLicenseDM(env, discordId, lines)
+}
+
+// Orchestrates the backend license step for one D1 grant row.
+// Safe to call once per grant; CAS + deterministic externalId make
+// concurrent/retried invocations no-ops or backend-deduped replays.
+export const processGiveAccessLicense = async (env: Env, opts: {
+  grantId: number; memberId: string; memberName?: string;
+  productName: string; planLabel: string; planId: number; expiresAt: number;
+}): Promise<any> => {
+  if (!licenseConfigured(env)) {
+    return { ok: false, skipped: true, error: 'License backend is not configured' }
+  }
+
+  const externalId = `giveaccess_${opts.grantId}_${opts.expiresAt}`
+
+  // Atomic claim — 'done' and fresh 'processing' are excluded; stale
+  // 'processing' (>10 min) may be reclaimed after a crashed run.
+  const claim = await env.DB.prepare(
+    `UPDATE grants SET license_status = 'processing', license_external_id = ?, license_error = NULL, license_at = unixepoch()
+     WHERE id = ? AND (license_status IS NULL OR license_status = 'failed'
+       OR (license_status = 'processing' AND license_at < unixepoch() - 600))`
+  ).bind(externalId, opts.grantId).run()
+  const claimed = ((claim as any)?.meta?.changes ?? 0) > 0
+  if (!claimed) {
+    const cur: any = await env.DB.prepare('SELECT license_status FROM grants WHERE id = ?').bind(opts.grantId).first()
+    return {
+      ok: cur?.license_status === 'done',
+      already: true,
+      licenseStatus: cur?.license_status || 'none',
+      externalId,
+    }
+  }
+
+  const fail = async (error: string, permanent = false) => {
+    await env.DB.prepare(
+      `UPDATE grants SET license_status = 'failed', license_error = ?, license_at = unixepoch() WHERE id = ?`
+    ).bind(String(error).slice(0, 400), opts.grantId).run()
+    return { ok: false, error, permanent }
+  }
+
+  const r = await grantPurchaseCall(env, {
+    externalId,
+    discordId: opts.memberId,
+    discordUsername: opts.memberName,
+    productName: opts.productName,
+    planLabel: opts.planLabel,
+    planId: opts.planId,
+  })
+  if (!r.ok) return fail(r.error || 'License grant failed', !!r.permanent)
+
+  // For duplicate replays the purchase response has no subscription — pull
+  // the live customer record so the DM/admin see real expiry/status.
+  let subscription = r.subscription
+  if (!subscription) {
+    try {
+      const { customer } = await getCustomer(env, opts.memberId)
+      const subs: any[] = Array.isArray(customer?.subscriptions) ? customer.subscriptions : []
+      const label = norm(String(opts.planLabel || ''))
+      subscription = subs.find((x: any) => norm(String(x?.typeName || '')) === label)
+        || subs.find((x: any) => label && norm(String(x?.typeName || '')).includes(label))
+        || null
+    } catch { /* DM falls back to plan label */ }
+  }
+
+  // DM the customer (best effort — never rolls back the grant)
+  let dm: { ok: boolean; error?: string } = { ok: false, error: 'not attempted' }
+  try {
+    dm = await sendGrantDM(env, opts.memberId, {
+      productName: opts.productName,
+      planLabel: opts.planLabel,
+      key: r.key,
+      subscription,
+    })
+  } catch (e) {
+    dm = { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+
+  await env.DB.prepare(
+    `UPDATE grants SET license_status = 'done', license_error = NULL, license_at = unixepoch() WHERE id = ?`
+  ).bind(opts.grantId).run()
+
+  return {
+    ok: true,
+    kind: r.kind,
+    key: r.key,
+    keyPreview: r.keyPreview,
+    duplicate: !!r.duplicate,
+    subscription,
+    dmOk: dm.ok,
+    dmError: dm.ok ? null : (dm.error || 'DM failed'),
+  }
+}

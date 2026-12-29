@@ -245,10 +245,17 @@ export const markOrderMessageCancelled = async (env: Env, orderId: string, actor
 // overwrites — this just gives a clear error before we try.
 export const botChannelPermissions = async (env: Env, guildId: string, _channelId: string, chan: any) => {
   try {
-    // members/@me is the one unguarded fetch — if it fails (bot removed from
-    // guild, token/guild mismatch) we cannot compute role perms at all, so
-    // report WHICH lookup failed instead of a bare "permission lookup failed".
-    const me: any = await discordFetch(env, `/guilds/${guildId}/members/@me`)
+    // Discord does NOT accept the literal "@me" as a user id on
+    // /guilds/{id}/members/{user.id} (400 Invalid Form Body, user_id) —
+    // resolve the authenticated bot identity first, validate it is a real
+    // snowflake, then look the member up by that id.
+    const meUser: any = await discordFetch(env, '/users/@me')
+      .catch((e) => { throw new Error(`bot identity lookup failed: ${e?.message || e}`) })
+    const botId = String(meUser?.id || '')
+    if (!/^\d{5,25}$/.test(botId)) {
+      throw new Error('bot identity lookup returned no valid user id')
+    }
+    const me: any = await discordFetch(env, `/guilds/${guildId}/members/${botId}`)
       .catch((e) => { throw new Error(`bot member lookup failed: ${e?.message || e}`) })
     const roleIds: string[] = Array.isArray(me?.roles) ? me.roles : []
     let perms = 0n

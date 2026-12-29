@@ -1,7 +1,7 @@
 import type { Env } from '../../../types/env'
 import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, botChannelPermissions } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
-import { fulfillOrder, retryDelivery } from '../license/fulfill'
+import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard } from './licensecard'
 
 const hexToBytes = (hex: string) => {
@@ -627,17 +627,52 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
       ? `♻️ Extended **${result.productName} — ${result.planLabel}** for <@${memberId}> until ${until}`
       : `✅ Gave **${result.productName} — ${result.planLabel}** to <@${memberId}> until ${until}`
 
-    // Respond NOW, assign the role in the background, then edit the reply
+    // Respond NOW, assign the role + license backend grant in the
+    // background, then edit the reply with the full outcome.
     const response = json({
       type: 4,
-      data: { content: `${baseMsg}\n_Role assignment in progress..._`, flags: 64 },
+      data: { content: `${baseMsg}\n_Role + license processing..._`, flags: 64 },
     })
 
     const finish = async () => {
       const role = await assignSubscriptionRole(env, memberId)
-      const final = role.ok ? baseMsg : `⚠️ ${baseMsg}\nRole assignment failed: ${role.error}`
+      const lines = [role.ok ? baseMsg : `⚠️ ${baseMsg}\nRole assignment failed: ${role.error}`]
+
+      // License backend grant — same purchase pipeline as orders. The D1
+      // grant row tracks license_status/externalId so retries dedupe.
+      if (result.grantId) {
+        try {
+          const lic = await processGiveAccessLicense(env, {
+            grantId: Number(result.grantId),
+            memberId,
+            memberName,
+            productName: result.productName,
+            planLabel: result.planLabel,
+            planId,
+            expiresAt: Number(result.expiresAt),
+          })
+          if (lic.skipped) {
+            lines.push(`⚠️ License backend not configured — Discord access granted, no license key issued.`)
+          } else if (lic.already) {
+            lines.push(`License: ${lic.ok ? '✅ already processed' : `⚠️ previous attempt ${lic.licenseStatus}`} (${lic.externalId})`)
+          } else if (lic.ok) {
+            const keyNote = lic.key ? 'new key issued' : lic.duplicate ? 'existing key (replay deduped)' : 'existing key reused'
+            lines.push(`License: ✅ granted — ${keyNote}`)
+            if (lic.dmOk) lines.push(`DM: ✅ sent to <@${memberId}>`)
+            else lines.push(`DM: ⚠️ failed (${lic.dmError || 'unknown'}) — user may have DMs closed; grant is unaffected`)
+          } else {
+            lines.push(`License: ❌ failed — ${lic.error}`)
+          }
+        } catch (e) {
+          console.error('giveaccess license step failed:', e)
+          lines.push(`License: ❌ unexpected error — ${e instanceof Error ? e.message : e}`)
+        }
+      } else {
+        lines.push('⚠️ License step skipped — grant row id unavailable')
+      }
+
       try {
-        await editOriginal(env, app, token, { content: final })
+        await editOriginal(env, app, token, { content: lines.join('\n') })
       } catch (e) {
         console.error('giveaccess followup edit failed:', e)
       }

@@ -117,6 +117,7 @@ export const grantAccess = async (
 
   const expiresAt = existing ? Math.max(existing.expires_at, newExpiry) : newExpiry
 
+  let grantId: number | null = existing ? existing.id : null
   if (existing) {
     // Keep the FIRST order_id — the grant "belongs" to the order that created
     // it, so cancelling a later extending order can't revoke earlier access.
@@ -124,21 +125,22 @@ export const grantAccess = async (
       .bind(expiresAt, opts.orderId || null, existing.id).run()
   } else {
     const actor = opts.actorName || opts.actorId || null
-    await env.DB.prepare(
+    const ins = await env.DB.prepare(
       `INSERT INTO grants (member_id, discord_user, product_id, product_name, plan_id, plan_label, role_id, order_id, starts_at, expires_at, added_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(opts.memberId, opts.memberName || null, plan.product_id, plan.product_name, opts.planId, plan.label, roleId, opts.orderId || null, now, expiresAt, actor).run()
+    grantId = Number((ins as any)?.meta?.last_row_id) || null
   }
 
   // Give the role (idempotent — Discord ignores duplicates).
   // skipRole: caller assigns it later via assignSubscriptionRole (fast interaction path)
   if (opts.skipRole) {
-    return { ok: true, extended: !!existing, expiresAt, planLabel: plan.label, productName: plan.product_name, rolePending: true }
+    return { ok: true, extended: !!existing, expiresAt, planLabel: plan.label, productName: plan.product_name, rolePending: true, grantId }
   }
   try {
     await discordFetch(env, `/guilds/${s.guildId}/members/${opts.memberId}/roles/${roleId}`, { method: 'PUT' })
   } catch (e) {
-    return { ok: false, error: `Grant saved but role assignment failed: ${e}` }
+    return { ok: false, error: `Grant saved but role assignment failed: ${e}`, grantId }
   }
 
   return {
@@ -147,6 +149,7 @@ export const grantAccess = async (
     expiresAt,
     planLabel: plan.label,
     productName: plan.product_name,
+    grantId,
   }
 }
 
