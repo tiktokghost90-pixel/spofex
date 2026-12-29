@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, botChannelPermissions, postAudit } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, postAudit } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard, timeLeftBreakdown } from './licensecard'
@@ -1231,9 +1231,12 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean, 
   return deferred
 }
 
-// /setupdate — admin-only launcher release publisher. Writes the manifest
-// served at GET /api/release/latest and upserts ONE persistent Discord
-// release card (PATCH when it exists, POST once otherwise).
+// /setupdate — RETIRED. Direct manifest publishing is disabled: launcher
+// releases must go through the staged-release workflow on the license
+// backend (pending release -> admin review -> "Push Update for All Users").
+// The command stays registered so admins get a clear pointer instead of an
+// unknown-command error; it never writes the legacy manifest or posts a
+// release card.
 const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
   const app = whAppId(interaction, env)
   const token = interaction.token
@@ -1251,169 +1254,20 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
         await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
         return
       }
-
-      const opts = interaction.data?.options || []
-      const get = (n: string) => opts.find((o: any) => o.name === n)?.value
-      const version = String(get('version') || '').trim()
-      const filename = String(get('filename') || '').trim().replace(/[\r\n`]/g, '')
-      const url = String(get('url') || '').trim()
-      const sha256 = String(get('sha256') || '').trim().toLowerCase()
-      const notes = String(get('notes') || '').trim().slice(0, 1500)
-      const required = !!opts.find((o: any) => o.name === 'required')?.value
-
-      if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$/.test(version)) {
-        await safeEditOriginal(env, app, token, '⚠️ Version must look like `1.2.0`.')
-        return
-      }
-      let parsed: URL | null = null
-      try { parsed = new URL(url) } catch { /* invalid */ }
-      if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password || url.length > 500) {
-        await safeEditOriginal(env, app, token, '⚠️ Download URL must be a valid HTTPS URL.')
-        return
-      }
-      if (!/^[a-f0-9]{64}$/.test(sha256)) {
-        await safeEditOriginal(env, app, token, '⚠️ sha256 must be the 64-char hex hash of the file (PowerShell: `Get-FileHash .\\file.exe -Algorithm SHA256`).')
-        return
-      }
-      if (!filename || filename.length > 100) {
-        await safeEditOriginal(env, app, token, '⚠️ Invalid filename.')
-        return
-      }
-
-      // ---- Target channel: explicit option > saved release_channel_id > orders channel ----
-      const channelOpt = get('channel')
-      let targetChannel: string | null = null
-      if (channelOpt) {
-        targetChannel = String(channelOpt)
-        // Validate: real channel, same guild, text(0) or announcement(5) type,
-        // and the bot can view/send/embed there.
-        let chan: any = null
-        try {
-          chan = await discordFetch(env, `/channels/${targetChannel}`)
-        } catch {
-          await safeEditOriginal(env, app, token, '⚠️ Could not read that channel — check the ID and bot access.')
-          return
-        }
-        if (!chan || chan.guild_id !== guildId || ![0, 5].includes(chan.type)) {
-          await safeEditOriginal(env, app, token, '⚠️ Pick a text or announcement channel in this server.')
-          return
-        }
-        const perms = await botChannelPermissions(env, guildId, targetChannel, chan)
-        if (!perms.ok) {
-          await safeEditOriginal(env, app, token, `⚠️ Bot lacks permission in that channel (${perms.missing}) — grant View Channel, Send Messages and Embed Links.`)
-          return
-        }
-        // Persist as the configured default release channel
-        await env.DB.prepare(
-          'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
-        ).bind('release_channel_id', targetChannel).run()
-      } else {
-        const saved: any = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'release_channel_id'`).first()
-        targetChannel = saved?.value || null
-      }
-
-      const s = await getDiscordSettings(env)
-      if (!targetChannel) targetChannel = s.ordersChannelId
-      if (!targetChannel) {
-        await safeEditOriginal(env, app, token, '⚠️ No release channel configured — pass the channel option or set the orders channel.')
-        return
-      }
-
-      // Preserve existing card ids + first-publish timestamp
-      const row: any = await env.DB.prepare(`SELECT value FROM settings WHERE key = 'launcher_release'`).first()
-      let prev: any = {}
-      try { prev = row?.value ? JSON.parse(row.value) : {} } catch { prev = {} }
-      const now = Math.floor(Date.now() / 1000)
-      const sameChannel = prev.card_channel_id === targetChannel
-      const release = {
-        version,
-        name: `SpoFex Launcher v${version}`,
-        filename,
-        url,
-        notes,
-        required,
-        sha256,
-        publishedAt: prev.publishedAt || now,
-        updatedAt: now,
-        card_channel_id: targetChannel,
-        // Old message id only counts if the card lives in the SAME channel
-        card_message_id: sameChannel ? (prev.card_message_id || null) : null,
-      }
-
-      // Channel changed: mark the OLD announcement as moved so it can't be
-      // mistaken for the latest release, then post fresh in the new channel.
-      if (prev.card_channel_id && prev.card_channel_id !== targetChannel && prev.card_message_id) {
-        try {
-          await discordFetch(env, `/channels/${prev.card_channel_id}/messages/${prev.card_message_id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({
-              content: `## 🚀 **SPOFEX LAUNCHER — RELEASE MOVED**\nThis announcement moved to <#${targetChannel}>.`,
-              components: [],
-            }),
-          })
-        } catch (e) {
-          console.error('release card move-notice failed:', e)
-        }
-      }
-
-      const cardBody = {
-        content:
-          `## 🚀 **SPOFEX LAUNCHER — NEW RELEASE**\n` +
-          `**SpoFex Launcher v${version}**\n` +
-          `\`${filename}\`\n` +
-          `🕒 Last updated <t:${now}:F> · <t:${now}:R>\n` +
-          (required ? '⚠️ **Required update** — the launcher will ask you to update before continuing.\n' : '') +
-          (notes ? `\n> ${notes.replace(/\n/g, '\n> ')}\n` : ''),
-        components: [{
-          type: 1,
-          components: [{
-            type: 2, style: 5,
-            label: `Download ${filename}`.slice(0, 80),
-            url,
-          }],
-        }],
-        allowed_mentions: { parse: [] },
-      }
-
-      let cardMsgId = release.card_message_id
-      if (cardMsgId) {
-        try {
-          await discordFetch(env, `/channels/${release.card_channel_id}/messages/${cardMsgId}`, {
-            method: 'PATCH', body: JSON.stringify(cardBody),
-          })
-        } catch {
-          cardMsgId = null // card deleted — repost below
-        }
-      }
-      if (!cardMsgId) {
-        const msg: any = await discordFetch(env, `/channels/${release.card_channel_id}/messages`, {
-          method: 'POST', body: JSON.stringify(cardBody),
-        })
-        cardMsgId = msg?.id || null
-      }
-      release.card_message_id = cardMsgId
-
-      await env.DB.prepare(
-        'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
-      ).bind('launcher_release', JSON.stringify(release)).run()
-
       const actorName = interaction.member?.user?.username || interaction.member?.user?.global_name || userId
       await postAudit(env, {
-        action: 'Launcher release published (/setupdate — legacy manifest)',
+        action: '/setupdate attempted — retired command',
         actor: actorName, actorId: userId, result: 'ok',
-        fields: {
-          Version: version, Required: required ? 'yes' : 'no',
-          File: filename, SHA256: sha256 ? `${sha256.slice(0, 16)}…` : null,
-          Channel: `<#${release.card_channel_id}>`,
-        },
       })
-
       await safeEditOriginal(env, app, token,
-        `✅ **Release published** — SpoFex Launcher **v${version}**\n` +
-        `Manifest: \`GET /api/release/latest\` · Card: ${cardMsgId ? 'updated' : 'posted'} in <#${release.card_channel_id}>`)
+        '⚠️ **Direct release publishing is disabled.**\n' +
+        'Launcher and program releases must go through the **staged release workflow**:\n' +
+        '1. Stage a pending release in the admin panel (artifact URL + SHA-256 + notes).\n' +
+        '2. Review it, then use **"Push Update for All Users"** to publish.\n' +
+        'Nothing is sent to customers until that explicit approval step.')
     } catch (e) {
       console.error('/setupdate failed:', e)
-      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to publish release'}`)
+      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
     }
   }
   if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()

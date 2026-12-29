@@ -22,23 +22,14 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
         'SELECT * FROM plans WHERE product_id = ? AND visible = 1 ORDER BY duration_value'
       ).bind(productId).all()
 
-      // Get stock count for each plan
-      const plansWithStock = await Promise.all(
-        plans.results.map(async (plan: any) => {
-          const stockResult = await env.DB.prepare(
-            'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-          ).bind(plan.id).first<any>()
-          return {
-            ...plan,
-            price: plan.price_cents / 100, // Convert cents to dollars
-            stock: stockResult?.count || 0
-          }
-        })
-      )
+      const plansWithPrice = plans.results.map((plan: any) => ({
+        ...plan,
+        price: plan.price_cents / 100, // Convert cents to dollars
+      }))
 
       return new Response(JSON.stringify({
         ...product,
-        plans: plansWithStock
+        plans: plansWithPrice
       }), {
         headers: { 'Content-Type': 'application/json' }
       })
@@ -54,22 +45,14 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
             'SELECT * FROM plans WHERE product_id = ? AND visible = 1 ORDER BY duration_value'
           ).bind(product.id).all()
 
-          const plansWithStock = await Promise.all(
-            plans.results.map(async (plan: any) => {
-              const stockResult = await env.DB.prepare(
-                'SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = "available"'
-              ).bind(plan.id).first<any>()
-              return {
-                ...plan,
-                price: plan.price_cents / 100,
-                stock: stockResult?.count || 0
-              }
-            })
-          )
+          const plansWithPrice = plans.results.map((plan: any) => ({
+            ...plan,
+            price: plan.price_cents / 100,
+          }))
 
           return {
             ...product,
-            plans: plansWithStock
+            plans: plansWithPrice
           }
         })
       )

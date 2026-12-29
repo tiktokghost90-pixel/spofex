@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import {
   getAdminToken, setAdminToken, clearAdminToken,
-  adminProducts, adminProductAction, adminPlanPrice, adminSetStock,
+  adminProducts, adminProductAction, adminPlanPrice,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
   adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminSettings, adminSaveSettings,
@@ -174,11 +174,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
     const label = window.prompt('Plan name (e.g. 1 Week, 2 Weeks, 1 Month, Lifetime, One Time Use):')
     if (!label) return
     const price = parseFloat(window.prompt('Price ($):') || '0') || 0
-    const stock = parseInt(window.prompt('Stock:') || '0') || 0
     try {
-      const res: any = await adminAddPlan(productId, label, 0, Math.round(price * 100))
-      const planId = res?.plan_id
-      if (planId && stock > 0) await adminSetStock(planId, stock)
+      await adminAddPlan(productId, label, 0, Math.round(price * 100))
       setMsg('Plan added!')
       await refresh()
     } catch (e: any) {

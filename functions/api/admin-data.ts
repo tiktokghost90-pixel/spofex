@@ -14,13 +14,6 @@ function isAdmin(request: Request, env: Env): boolean {
   return request.headers.get('authorization') === `Bearer ${token}`
 }
 
-const stockCount = async (env: Env, planId: number) => {
-  const r = await env.DB.prepare(
-    `SELECT COUNT(*) as count FROM codes WHERE plan_id = ? AND status = 'available'`
-  ).bind(planId).first<any>()
-  return r?.count || 0
-}
-
 async function mapProducts(env: Env, admin = false) {
   const products = await env.DB.prepare('SELECT * FROM products ORDER BY sort_order ASC, created_at ASC').all<any>()
   const out = []
@@ -36,7 +29,6 @@ async function mapProducts(env: Env, admin = false) {
         value: pl.duration_value,
         price: pl.price_cents / 100,
         price_cents: pl.price_cents,
-        stock: await stockCount(env, pl.id),
         visible: pl.visible,
       })
     }
@@ -218,37 +210,6 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         'UPDATE plans SET price_cents = ?, updated_at = unixepoch() WHERE id = ?'
       ).bind(Math.round(price_cents), plan_id).run()
       return json({ success: true })
-    }
-
-    // ---------- STOCK ----------
-    if (action === 'stock' && method === 'POST') {
-      const body: any = await request.json()
-      const { plan_id, stock } = body
-      if (!plan_id || stock == null || stock < 0) return json({ error: 'plan_id and stock required' }, 400)
-      const target = Math.floor(stock)
-      const current = await stockCount(env, plan_id)
-      const plan = await env.DB.prepare('SELECT product_id FROM plans WHERE id = ?').bind(plan_id).first<any>()
-      if (!plan) return json({ error: 'Plan not found' }, 404)
-
-      if (target > current) {
-        const stmt = env.DB.prepare(
-          `INSERT INTO codes (product_id, plan_id, code, status) VALUES (?, ?, ?, 'available')`
-        )
-        const batch = []
-        for (let i = 0; i < target - current; i++) {
-          batch.push(stmt.bind(plan.product_id, plan_id, `AUTO-${plan_id}-${Date.now()}-${i}-${crypto.randomUUID().slice(0, 8)}`))
-        }
-        await env.DB.batch(batch)
-      } else if (target < current) {
-        const rows = await env.DB.prepare(
-          `SELECT id FROM codes WHERE plan_id = ? AND status = 'available' ORDER BY id LIMIT ?`
-        ).bind(plan_id, current - target).all<any>()
-        if (rows.results.length) {
-          const del = env.DB.prepare('DELETE FROM codes WHERE id = ?')
-          await env.DB.batch(rows.results.map((r: any) => del.bind(r.id)))
-        }
-      }
-      return json({ success: true, stock: target })
     }
 
     // ---------- ORDERS ----------

@@ -92,15 +92,17 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       }
     }
 
-    // Apply coupon discount if provided (validate on server)
+    // Apply coupon discount if provided. A supplied code that is unknown or
+    // inactive is a hard error — never silently charge full price.
     let discountAmount = 0
     if (coupon_code) {
       const coupon = await env.DB.prepare(
         'SELECT * FROM coupons WHERE code = ? AND active = 1'
-      ).bind(coupon_code).first<any>()
-      if (coupon) {
-        discountAmount = Math.floor(expectedAmount * (coupon.discount_percent / 100))
+      ).bind(String(coupon_code).toUpperCase()).first<any>()
+      if (!coupon) {
+        return json({ error: 'Invalid or inactive coupon code' }, 400)
       }
+      discountAmount = Math.floor(expectedAmount * (coupon.discount_percent / 100))
     }
 
     const amountCents = expectedAmount - discountAmount

@@ -605,7 +605,7 @@ function ProductPage({ product, addToCart, onBuyNow, onOtherPayment }: {
   const [i, setI] = useState(0)
   const plans = product.plans || []
   const base = plans[i]
-  const plan = base && { ...base, price: base.price, stock: base.stock }
+  const plan = base && { ...base, price: base.price }
   const price = plan?.price
   const canBuy = !!plan && price != null && price > 0
 
@@ -907,7 +907,7 @@ function CheckoutPage({ items, clearCart, source = 'product', settings }: {
         discord,
         payment_method: selectedMethod,
         tx_id: txid || undefined,
-        coupon_code: discount > 0 ? couponCode : undefined,
+        coupon_code: couponCode?.trim() ? couponCode.trim() : undefined,
         amount: subtotal,
         proof_url: proofUrl,
       })

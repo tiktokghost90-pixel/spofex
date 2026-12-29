@@ -3,7 +3,6 @@ import { onRequestPost as ordersPost } from '../functions/api/orders'
 import { onRequestGet as orderGet } from '../functions/api/orders/[id]'
 import { onRequestPost as orderVerifyPost } from '../functions/api/orders/[id]/verify'
 import { onRequestGet as settingsGet, onRequestPost as settingsPost } from '../functions/api/settings'
-import { onRequestPost as orderLegacyPost, onRequestGet as orderLegacyGet } from '../functions/api/order'
 import { handleAdminApi } from '../functions/api/admin-data'
 import { onRequestGet as couponsGet } from '../functions/api/coupons'
 import { onRequestGet as orderStatusGet } from '../functions/api/order-status'
@@ -37,8 +36,33 @@ const json404 = () =>
     headers: { 'Content-Type': 'application/json' },
   })
 
-export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+// Production security headers applied to every response (API + assets).
+// CSP allows only same-origin scripts/styles/connects plus Discord's
+// OAuth/API endpoints — the SPA is fully self-hosted.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "font-src 'self' data:",
+  "connect-src 'self' https://discord.com",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self' https://discord.com",
+].join('; ')
+
+const withSecurityHeaders = (res: Response): Response => {
+  const headers = new Headers(res.headers)
+  headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains')
+  headers.set('x-content-type-options', 'nosniff')
+  headers.set('referrer-policy', 'strict-origin-when-cross-origin')
+  headers.set('x-frame-options', 'DENY')
+  headers.set('content-security-policy', CSP)
+  headers.set('permissions-policy', 'camera=(), microphone=(), geolocation=()')
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+}
+
+const routeRequest = async (request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> => {
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, '') || '/'
     const method = request.method.toUpperCase()
@@ -147,19 +171,16 @@ export default {
         return methodNotAllowed()
       }
 
-      // /api/order (legacy)
-      if (path === '/api/order') {
-        if (method === 'POST') return orderLegacyPost({ request, env } as any)
-        if (method === 'GET') return orderLegacyGet({ request, env } as any)
-        return methodNotAllowed()
-      }
-
       return json404()
     }
 
     // Static assets / SPA fallback
     return env.ASSETS.fetch(request)
-  },
+}
+
+export default {
+  fetch: (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> =>
+    routeRequest(request, env, ctx).then(withSecurityHeaders),
 
   // Cron: expire Discord role grants every 5 minutes
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {

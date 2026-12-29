@@ -1,4 +1,4 @@
-export type Plan = { id?: number; label: string; value: number; price: number | null; stock: number; visible?: number }
+export type Plan = { id?: number; label: string; value: number; price: number | null; visible?: number }
 export type Product = { id: string; name: string; about: string; image: string; plans: Plan[]; visible?: number; sort_order?: number; license_product?: string | null }
 
 export const DEFAULT_SETTINGS = {
@@ -30,7 +30,6 @@ const mapPlan = (pl: any): Plan => ({
   label: pl.label,
   value: pl.duration_value ?? pl.value ?? 0,
   price: pl.price ?? (pl.price_cents != null ? pl.price_cents / 100 : null),
-  stock: pl.stock ?? 0,
   visible: pl.visible,
 })
 
@@ -54,7 +53,7 @@ export const mapAdminProduct = (x: any): Product => ({
   sort_order: x.sort_order,
   plans: (x.plans || []).map((pl: any) => ({
     id: pl.id, label: pl.label, value: pl.value, price: pl.price,
-    stock: pl.stock, visible: pl.visible,
+    visible: pl.visible,
   })),
 })
 
@@ -159,8 +158,7 @@ export const adminRevokeGrant = (id: number) =>
   adminApi('grants', { method: 'POST', body: JSON.stringify({ id }) })
 export const adminToggleGrant = (id: number) =>
   adminApi('grants', { method: 'POST', body: JSON.stringify({ id, grant_action: 'toggle' }) })
-export const adminSetStock = (plan_id: number, stock: number) =>
-  adminApi('stock', { method: 'POST', body: JSON.stringify({ plan_id, stock }) })
+// adminSetStock removed — stock counters were cosmetic; keys are fulfilled on demand.
 export const adminOrders = () => adminApi('orders')
 export const adminOrderStatus = (id: string, status: string) =>
   adminApi('orders', { method: 'POST', body: JSON.stringify({ id, status }) })
