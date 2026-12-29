@@ -326,7 +326,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       if (!id || !['pending', 'paid', 'cancelled', 'refunded'].includes(status)) {
         return json({ error: 'id and valid status required' }, 400)
       }
-      const order = await env.DB.prepare('SELECT id, status FROM orders WHERE id = ?').bind(id).first<any>()
+      const order = await env.DB.prepare('SELECT id, status, discord_member_id FROM orders WHERE id = ?').bind(id).first<any>()
       if (!order) return json({ error: 'Order not found' }, 404)
 
       if (status === 'refunded') {
@@ -346,7 +346,9 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         ).bind(id).run()
         const revoke = await processBackendRevokes(env, id)
         await postAudit(env, {
-          action: 'Order refunded (admin panel)', actor: 'Admin panel', result: 'ok',
+          action: 'Order refunded (admin panel)', actor: 'Admin panel', customerId: order.discord_member_id,
+          result: ['failed', 'pending', 'manual_review'].includes(revoke.revokeStatus || '')
+            ? `warning: backend revoke ${revoke.revokeStatus || 'pending'}` : 'ok',
           fields: { Order: id, BackendRevoke: revoke.revokeStatus || 'n/a', RevokeError: revoke.revokeError || null },
         })
         return json({
@@ -366,7 +368,9 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         const r = await cancelPaidOrder(env, id, { id: 'admin-panel', name: 'Admin panel' })
         if (!r.ok) return json({ error: r.error || 'Failed' }, 400)
         await postAudit(env, {
-          action: 'Paid order cancelled (admin panel)', actor: 'Admin panel', result: 'ok',
+          action: 'Paid order cancelled (admin panel)', actor: 'Admin panel', customerId: order.discord_member_id,
+          result: ['failed', 'pending', 'manual_review'].includes(r.revokeStatus || '')
+            ? `warning: backend revoke ${r.revokeStatus || 'pending'}` : 'ok',
           fields: { Order: id, BackendRevoke: r.revokeStatus || 'n/a', RevokeError: r.revokeError || null },
         })
         return json({ success: true, revoke_status: r.revokeStatus, revoke_error: r.revokeError || null })
@@ -381,7 +385,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       if (status === 'paid') await markOrderMessageVerified(env, id)
       await postAudit(env, {
         action: `Order ${status === 'paid' ? 'approved' : status + 'd'} (admin panel)`,
-        actor: 'Admin panel',
+        actor: 'Admin panel', customerId: order.discord_member_id,
         result: result.already ? `already ${result.status}` : 'ok',
         fields: { Order: id, NewStatus: status },
       })
@@ -451,7 +455,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
         if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
         await postAudit(env, {
           action: grant.disabled ? 'Grant reactivated (admin panel)' : 'Grant deactivated (admin panel)',
-          actor: 'Admin panel', result: 'ok',
+          actor: 'Admin panel', customerId: gInfo?.member_id, result: 'ok',
           fields: { Grant: `#${id}`, Customer: gInfo?.member_id, Product: gInfo?.product_name, Plan: gInfo?.plan_label },
         })
         return json({ success: true })
@@ -460,7 +464,7 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       if (!result.ok) return json({ error: result.error || 'Failed' }, 400)
       await postAudit(env, {
         action: 'Grant revoked (admin panel)',
-        actor: 'Admin panel', result: 'ok',
+        actor: 'Admin panel', customerId: gInfo?.member_id, result: 'ok',
         fields: { Grant: `#${id}`, Customer: gInfo?.member_id, Product: gInfo?.product_name, Plan: gInfo?.plan_label },
       })
       return json({ success: true })

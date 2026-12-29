@@ -22,29 +22,85 @@ export const discordFetch = async (env: Env, path: string, init?: RequestInit) =
 
 // ---------- Audit log ----------
 // Posts admin/security events to the dedicated audit channel
-// (settings.discord_audit_channel_id). Best-effort: never throws, never
-// includes secrets or full license keys — callers pass safe fields only.
+// (settings.discord_audit_channel_id) as professional embeds.
+// Best-effort: never throws, never includes secrets or full license keys —
+// callers pass safe fields only. Mentions are limited to the actor/customer
+// user IDs via allowed_mentions.users so only intended users are notified.
+
+const AUDIT_STATUS = {
+  ok: { label: 'Success', color: 0x22c55e, icon: '✅' },
+  warn: { label: 'Partial', color: 0xf59e0b, icon: '⚠️' },
+  fail: { label: 'Failed', color: 0xef4444, icon: '❌' },
+} as const
+type AuditStatus = keyof typeof AUDIT_STATUS
+
+const auditStatusOf = (result?: string): AuditStatus => {
+  const r = (result || '').toLowerCase()
+  if (/warn|fallback|skip|partial|role failed|unexpected|manual_review/.test(r)) return 'warn'
+  if (/fail|error|denied|refus/.test(r)) return 'fail'
+  return 'ok'
+}
+
+const DISCORD_ID = /^\d{15,25}$/
+const asDiscordId = (v?: string | number | null) => {
+  const s = v === null || v === undefined ? '' : String(v).trim()
+  return DISCORD_ID.test(s) ? s : null
+}
+
 export const postAudit = async (env: Env, entry: {
   action: string
   actor?: string | null
   actorId?: string | null
+  customerId?: string | null
   result?: string
   fields?: Record<string, string | number | null | undefined>
 }) => {
   try {
     const channelId = (await getSetting(env, 'discord_audit_channel_id')).trim()
     if (!channelId) return
-    const lines = [`**${entry.action}**`]
-    if (entry.actor) lines.push(`Actor: ${entry.actor}${entry.actorId ? ` (<@${entry.actorId}>)` : ''}`)
-    if (entry.result) lines.push(`Result: ${entry.result}`)
-    for (const [k, v] of Object.entries(entry.fields || {})) {
-      if (v !== null && v !== undefined && String(v) !== '') lines.push(`${k}: ${v}`)
+
+    const status = auditStatusOf(entry.result)
+    const meta = AUDIT_STATUS[status]
+    const fields = entry.fields || {}
+
+    const actorId = asDiscordId(entry.actorId)
+    const customerId = asDiscordId(entry.customerId) || asDiscordId(fields.Customer)
+
+    const descriptionParts: string[] = []
+    if (actorId) descriptionParts.push(`**Actor:** <@${actorId}>`)
+    else if (entry.actor) descriptionParts.push(`**Actor:** ${entry.actor}`)
+    if (customerId) descriptionParts.push(`**Customer:** <@${customerId}>`)
+
+    const embedFields: any[] = [{
+      name: 'Result',
+      value: (entry.result && entry.result.trim() && entry.result.trim() !== 'ok'
+        ? `${meta.label} — ${entry.result.trim()}`
+        : meta.label).slice(0, 1024),
+      inline: true,
+    }]
+    let count = 0
+    for (const [k, v] of Object.entries(fields)) {
+      if (count >= 24) break
+      if (v === null || v === undefined || String(v) === '') continue
+      embedFields.push({ name: String(k).slice(0, 250), value: String(v).slice(0, 1024), inline: true })
+      count++
     }
+
+    const embed = {
+      title: `${meta.icon} ${entry.action}`.slice(0, 256),
+      color: meta.color,
+      description: descriptionParts.join('\n').slice(0, 2048) || undefined,
+      fields: embedFields,
+      footer: { text: 'SpoFex Security Audit' },
+      timestamp: new Date().toISOString(),
+    }
+
+    const mentionIds = [actorId, customerId].filter((v): v is string => !!v)
     await discordFetch(env, `/channels/${channelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
-        content: lines.join('\n').slice(0, 1900),
-        allowed_mentions: { parse: [] },
+        embeds: [embed],
+        allowed_mentions: { parse: [], users: mentionIds },
       }),
     })
   } catch (e) {

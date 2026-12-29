@@ -342,8 +342,9 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         const f = await fulfillOrder(env, orderId, actor)
         await postAudit(env, {
           action: 'License fulfillment (ticket)',
-          actor: actor.name, actorId: userId,
-          result: f.ok ? `ok (${f.licenseStatus})` : `failed: ${(f.errors || [f.error]).filter(Boolean).join('; ') || 'unknown'}`,
+          actor: actor.name, actorId: userId, customerId: fresh?.discord_member_id,
+          result: !f.ok ? `failed: ${(f.errors || [f.error]).filter(Boolean).join('; ') || 'unknown'}`
+            : f.grantsError ? `warning: grant mirror — ${f.grantsError}` : `ok (${f.licenseStatus})`,
           fields: {
             Order: fresh?.short_id || orderId,
             Customer: fresh?.discord || fresh?.discord_member_id,
@@ -402,8 +403,9 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
         await markOrderMessageLicense(env, orderId, f.licenseStatus || 'failed')
         await postAudit(env, {
           action: 'License fulfillment',
-          actor: actor.name, actorId: userId,
-          result: f.ok ? `ok (${f.licenseStatus})` : `failed: ${(f.errors || [f.error]).filter(Boolean).join('; ') || 'unknown'}`,
+          actor: actor.name, actorId: userId, customerId: order.discord_member_id,
+          result: !f.ok ? `failed: ${(f.errors || [f.error]).filter(Boolean).join('; ') || 'unknown'}`
+            : f.grantsError ? `warning: grant mirror — ${f.grantsError}` : `ok (${f.licenseStatus})`,
           fields: {
             Order: order.short_id || orderId,
             Customer: order.discord || order.discord_member_id,
@@ -652,7 +654,7 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
 
         await postAudit(env, {
           action: 'Access removed (/removeaccess)',
-          actor: actor.name, actorId: userId,
+          actor: actor.name, actorId: userId, customerId: memberId,
           result: result?.revoked ? 'ok'
             : result?.ok === false ? `failed: ${result.error || 'unknown'}`
             : result?.ok && result?.skipped ? 'fallback: no license mapping'
@@ -754,7 +756,7 @@ const handleButton = async (env: Env, interaction: any, request: Request, ctx?: 
       ).bind(orderId).first().catch(() => null)
       await postAudit(env, {
         action: action === 'accept' ? 'Order payment approved' : 'Order rejected',
-        actor: actor.name, actorId: userId,
+        actor: actor.name, actorId: userId, customerId: audOrder?.discord_member_id,
         result: !result.ok ? `failed: ${result.error || 'unknown'}` : result.already ? `already ${result.status}` : 'ok',
         fields: {
           Order: audOrder?.short_id || orderId,
@@ -941,8 +943,9 @@ const handleGiveAccess = async (env: Env, interaction: any, ctx?: ExecutionConte
 
       await postAudit(env, {
         action: result.extended ? 'Access extended (/giveaccess)' : 'Access granted (/giveaccess)',
-        actor: actorName, actorId: userId,
-        result: role.ok ? 'ok' : `role failed: ${role.error}`,
+        actor: actorName, actorId: userId, customerId: memberId,
+        result: !role.ok ? `role failed: ${role.error}`
+          : /^(failed|error)/.test(licSummary) ? `warning: license step ${licSummary}` : 'ok',
         fields: {
           Customer: memberId, CustomerName: memberName,
           Product: result.productName, Plan: result.planLabel,
