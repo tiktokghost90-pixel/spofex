@@ -1,5 +1,5 @@
 import type { Env } from '../../types/env'
-import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, botChannelPermissions, postAudit } from './discord/lib'
+import { updateOrderStatus, discordFetch, getDiscordSettings, getSetting, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, inspectChannelAccess, postAudit } from './discord/lib'
 import { revokeGrant, acceptOrderWithGrant, ALL_COMMANDS, setGrantDisabled, cancelPaidOrder } from './discord/grants'
 import { fulfillOrder, retryDelivery } from './license/fulfill'
 import { retryBackendRevoke, processBackendRevokes } from './license/revoke'
@@ -504,6 +504,71 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       return json({ error: 'Unknown action' }, 400)
     }
 
+    // ---------- DISCORD CHANNEL ACCESS TEST ----------
+    // Admin-panel diagnostics: verifies the bot can actually reach and post
+    // in a channel. POST { channel_id?, post_test? } — channel_id defaults to
+    // the configured License Center channel. post_test sends a real embed and
+    // immediately deletes it to prove View/Send/Embed end-to-end.
+    if (action === 'discord_test' && method === 'POST') {
+      const cfg = await getDiscordSettings(env)
+      if (!cfg.guildId) return json({ error: 'Discord guild not configured' }, 400)
+
+      let body: any = {}
+      try { body = await request.json() } catch { /* empty body ok */ }
+      const rawChannel = String(body?.channel_id || (await getSetting(env, 'license_center_channel_id')) || '').trim()
+      if (!rawChannel) return json({ error: 'No channel ID provided and License Center Channel ID is not configured', ok: false }, 400)
+      if (!/^\d{15,25}$/.test(rawChannel)) {
+        return json({ error: `Invalid channel ID "${rawChannel}" — must be a numeric Discord channel ID`, ok: false }, 400)
+      }
+
+      const report = await inspectChannelAccess(env, cfg.guildId, rawChannel)
+      const out: any = { ...report, ok: report.ok }
+
+      if (report.ok && body?.post_test) {
+        try {
+          const msg: any = await discordFetch(env, `/channels/${rawChannel}/messages`, {
+            method: 'POST',
+            body: JSON.stringify({
+              embeds: [{
+                title: 'SpoFex Bot Access Test',
+                description: 'This is an automated access test from the SpoFex admin panel. It will be deleted immediately.',
+                color: 0x22c55e,
+                footer: { text: 'SpoFex Admin Diagnostics' },
+                timestamp: new Date().toISOString(),
+              }],
+              allowed_mentions: { parse: [] },
+            }),
+          })
+          out.post_test = { ok: true, message_id: msg?.id }
+          try {
+            await discordFetch(env, `/channels/${rawChannel}/messages/${msg?.id}`, { method: 'DELETE' })
+            out.post_test.deleted = true
+          } catch {
+            out.post_test.deleted = false
+            out.post_test.delete_error = 'Test message posted but could not be auto-deleted'
+          }
+        } catch (e: any) {
+          out.ok = false
+          out.post_test = {
+            ok: false,
+            discord_code: typeof e?.discordCode === 'number' ? e.discordCode : undefined,
+            discord_status: typeof e?.discordStatus === 'number' ? e.discordStatus : undefined,
+            error: e instanceof Error ? e.message.slice(0, 200) : String(e),
+          }
+        }
+      }
+
+      console.log('discord_test', JSON.stringify({
+        guild_id: cfg.guildId, channel_id: rawChannel, bot_user_id: report.bot_user_id,
+        channel_type: report.channel_type, ok: out.ok,
+        effective_permissions: report.effective_permissions,
+        missing_permissions: report.missing_permissions,
+        discord_code: report.discord_code ?? out.post_test?.discord_code,
+        stage: report.stage,
+      }))
+      return json(out)
+    }
+
     // ---------- LICENSE CENTER PANEL ----------
     // Posts (or updates) the persistent "My License" panel in the channel
     // configured via settings.license_center_channel_id. Panel message id +
@@ -520,23 +585,19 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       }
       const channelId = rawChannel
 
-      // Verify the channel exists in our guild, is a text/announcement
-      // channel, and the bot can post embeds there.
-      let chan: any
-      try {
-        chan = await discordFetch(env, `/channels/${channelId}`)
-      } catch (e: any) {
-        return json({ error: `Could not access channel ${channelId}: ${e?.message || 'Discord API error'}` }, 502)
-      }
-      if (!chan || String(chan.guild_id) !== String(cfg.guildId)) {
-        return json({ error: `Channel ${channelId} not found in the configured guild` }, 400)
-      }
-      if (![0, 5].includes(chan.type)) {
-        return json({ error: `Channel ${channelId} is not a text or announcement channel (type ${chan.type})` }, 400)
-      }
-      const perms = await botChannelPermissions(env, cfg.guildId, channelId, chan)
-      if (!perms.ok) {
-        return json({ error: `Bot lacks permission in channel ${channelId}: missing ${perms.missing}` }, 400)
+      // Verify channel access with Discord's real effective permissions:
+      // fetches the channel fresh, checks guild membership/type, computes
+      // base role permissions (Administrator-aware) + channel overwrites,
+      // and reports the exact missing permission names or API error code.
+      const report = await inspectChannelAccess(env, cfg.guildId, channelId)
+      if (!report.ok) {
+        return json({
+          error: report.message || `Bot cannot post in channel ${channelId}`,
+          stage: report.stage,
+          discord_code: report.discord_code,
+          missing_permissions: report.missing_permissions,
+          channel_type: report.channel_type,
+        }, report.stage === 'channel_fetch' || report.stage === 'api_error' ? 502 : 400)
       }
 
       const rows = await env.DB.prepare(

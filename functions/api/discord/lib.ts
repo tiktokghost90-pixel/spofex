@@ -15,7 +15,12 @@ export const discordFetch = async (env: Env, path: string, init?: RequestInit) =
   })
   if (!res.ok) {
     const text = await res.text().catch(() => '')
-    throw new Error(`Discord API ${res.status}: ${text.slice(0, 200)}`)
+    let discordCode: number | undefined
+    try { discordCode = JSON.parse(text)?.code } catch { /* non-JSON error body */ }
+    const err: any = new Error(`Discord API ${res.status}: ${text.slice(0, 200)}`)
+    err.discordStatus = res.status
+    err.discordCode = discordCode
+    throw err
   }
   return res.status === 204 ? null : res.json()
 }
@@ -327,43 +332,202 @@ export const markOrderMessageCancelled = async (env: Env, orderId: string, actor
   }])
 }
 
-// Best-effort bot permission check for a channel: OR of @everyone + the
-// bot member's role permissions, minus @everyone deny overwrites. Discord's
-// own 403 on the actual post remains the authoritative check for role-level
-// overwrites — this just gives a clear error before we try.
-export const botChannelPermissions = async (env: Env, guildId: string, _channelId: string, chan: any) => {
+// Discord permission bits (https://discord.com/developers/docs/topics/permissions)
+export const DISCORD_PERM = {
+  ADMINISTRATOR: 1n << 3n,
+  MANAGE_MESSAGES: 1n << 13n,
+  EMBED_LINKS: 1n << 14n,
+  VIEW_CHANNEL: 1n << 10n,
+  SEND_MESSAGES: 1n << 11n,
+  READ_MESSAGE_HISTORY: 1n << 16n,
+  SEND_MESSAGES_IN_THREADS: 1n << 38n,
+} as const
+
+const PERM_NAME: Record<string, string> = {
+  ADMINISTRATOR: 'Administrator',
+  VIEW_CHANNEL: 'View Channel',
+  SEND_MESSAGES: 'Send Messages',
+  SEND_MESSAGES_IN_THREADS: 'Send Messages in Threads',
+  EMBED_LINKS: 'Embed Links',
+  READ_MESSAGE_HISTORY: 'Read Message History',
+  MANAGE_MESSAGES: 'Manage Messages',
+}
+
+export type ChannelAccessReport = {
+  ok: boolean
+  stage: 'ok' | 'channel_fetch' | 'wrong_guild' | 'unsupported_type' | 'bot_identity' | 'bot_not_in_guild' | 'api_error'
+  guild_id: string
+  channel_id: string
+  bot_user_id?: string
+  channel_type?: number
+  channel_name?: string
+  effective_permissions?: string
+  missing_permissions?: string[]
+  discord_code?: number
+  discord_status?: number
+  message?: string
+}
+
+const THREAD_TYPES = new Set([10, 11, 12])
+const DEFAULT_CHANNEL_TYPES = [0, 5] // guild text + announcement
+
+const discordErrorInfo = (e: any) => ({
+  discord_code: typeof e?.discordCode === 'number' ? e.discordCode : undefined,
+  discord_status: typeof e?.discordStatus === 'number' ? e.discordStatus : undefined,
+  detail: e instanceof Error ? e.message : String(e),
+})
+
+const discordErrorText = (info: { discord_code?: number; discord_status?: number; detail: string }) => {
+  const bits = [
+    info.discord_status ? `HTTP ${info.discord_status}` : '',
+    info.discord_code ? `code ${info.discord_code}` : '',
+  ].filter(Boolean).join(', ')
+  return bits ? `${info.detail} (${bits})` : info.detail
+}
+
+// Computes the bot's EFFECTIVE permissions in a channel using Discord's real
+// algorithm — base = @everyone + member role permissions (Administrator
+// short-circuits to all), then channel overwrites applied in order
+// (@everyone → member roles → member). Fresh API lookups only; no cached
+// member/role/permission data. `chan` may be a pre-fetched channel object to
+// avoid a duplicate API call.
+export const inspectChannelAccess = async (
+  env: Env,
+  guildId: string,
+  channelId: string,
+  chan?: any,
+  opts?: { required?: (keyof typeof DISCORD_PERM)[]; channelTypes?: number[] }
+): Promise<ChannelAccessReport> => {
+  const base: ChannelAccessReport = { ok: false, stage: 'api_error', guild_id: guildId, channel_id: channelId }
+  const fail = (stage: ChannelAccessReport['stage'], message: string, extra?: Partial<ChannelAccessReport>): ChannelAccessReport =>
+    ({ ...base, ...extra, stage, message, ok: false })
+
   try {
-    // Discord does NOT accept the literal "@me" as a user id on
-    // /guilds/{id}/members/{user.id} (400 Invalid Form Body, user_id) —
-    // resolve the authenticated bot identity first, validate it is a real
-    // snowflake, then look the member up by that id.
-    const meUser: any = await discordFetch(env, '/users/@me')
-      .catch((e) => { throw new Error(`bot identity lookup failed: ${e?.message || e}`) })
-    const botId = String(meUser?.id || '')
-    if (!/^\d{5,25}$/.test(botId)) {
-      throw new Error('bot identity lookup returned no valid user id')
+    if (!chan) {
+      try {
+        chan = await discordFetch(env, `/channels/${channelId}`)
+      } catch (e: any) {
+        const info = discordErrorInfo(e)
+        const hint = info.discord_code === 10003
+          ? 'Unknown Channel — the ID does not exist or is not visible to the bot'
+          : info.discord_code === 50001
+            ? 'Missing Access — the bot cannot see this channel (check channel visibility/permission overwrites)'
+            : info.discord_code === 50013
+              ? 'Missing Permissions — the bot lacks access to this channel'
+              : 'Discord API error while fetching the channel'
+        return fail('channel_fetch', `Cannot access channel ${channelId}: ${hint}. ${discordErrorText(info)}`, info)
+      }
     }
-    const me: any = await discordFetch(env, `/guilds/${guildId}/members/${botId}`)
-      .catch((e) => { throw new Error(`bot member lookup failed: ${e?.message || e}`) })
-    const roleIds: string[] = Array.isArray(me?.roles) ? me.roles : []
+    if (!chan || String(chan.guild_id) !== String(guildId)) {
+      return fail('wrong_guild', `Channel ${channelId} does not belong to the configured server (guild ${guildId})`)
+    }
+    const allowedTypes = opts?.channelTypes ?? DEFAULT_CHANNEL_TYPES
+    if (!allowedTypes.includes(chan.type)) {
+      return fail('unsupported_type', `Channel ${channelId} has unsupported type ${chan.type} (expected a text/announcement channel)`)
+    }
+
+    let botId = ''
+    try {
+      const meUser: any = await discordFetch(env, '/users/@me')
+      botId = String(meUser?.id || '')
+    } catch (e: any) {
+      const info = discordErrorInfo(e)
+      return fail('bot_identity', `Bot identity lookup failed: ${discordErrorText(info)}`, info)
+    }
+    if (!/^\d{5,25}$/.test(botId)) {
+      return fail('bot_identity', 'Bot identity lookup returned no valid user id')
+    }
+
+    let member: any
+    try {
+      member = await discordFetch(env, `/guilds/${guildId}/members/${botId}`)
+    } catch (e: any) {
+      const info = discordErrorInfo(e)
+      const notInGuild = info.discord_status === 404 || [10007, 10013, 10014].includes(info.discord_code ?? -1)
+      return fail(
+        notInGuild ? 'bot_not_in_guild' : 'api_error',
+        notInGuild
+          ? `Bot (user ${botId}) is not a member of the configured server ${guildId}`
+          : `Bot member lookup failed: ${discordErrorText(info)}`,
+        { ...info, bot_user_id: botId }
+      )
+    }
+
+    let roles: any[] = []
+    try {
+      const r: any = await discordFetch(env, `/guilds/${guildId}/roles`)
+      roles = Array.isArray(r) ? r : []
+    } catch (e: any) {
+      const info = discordErrorInfo(e)
+      return fail('api_error', `Guild roles lookup failed: ${discordErrorText(info)}`, { ...info, bot_user_id: botId })
+    }
+    const roleById = new Map<string, any>(roles.map((r: any) => [String(r.id), r]))
+
     let perms = 0n
-    const everyone: any = await discordFetch(env, `/guilds/${guildId}/roles/${guildId}`).catch(() => null)
+    const everyone = roleById.get(String(guildId))
     if (everyone?.permissions) perms |= BigInt(everyone.permissions)
-    for (const rid of roleIds) {
-      const r: any = await discordFetch(env, `/guilds/${guildId}/roles/${rid}`).catch(() => null)
+    const memberRoles: string[] = Array.isArray(member?.roles) ? member.roles.map(String) : []
+    for (const rid of memberRoles) {
+      const r = roleById.get(rid)
       if (r?.permissions) perms |= BigInt(r.permissions)
     }
-    const ow = Array.isArray(chan?.permission_overwrites) ? chan.permission_overwrites : []
-    for (const o of ow) {
-      if (o.type === 0 && String(o.id) === String(guildId)) perms &= ~BigInt(o.deny || '0')
+
+    // Administrator grants every permission and bypasses channel overwrites.
+    const ALL_PERMS = (1n << 52n) - 1n
+    if (!(perms & DISCORD_PERM.ADMINISTRATOR)) {
+      const ow = Array.isArray(chan?.permission_overwrites) ? chan.permission_overwrites : []
+      const applyOverwrite = (o: any) => {
+        perms = (perms & ~BigInt(o.deny || '0')) | BigInt(o.allow || '0')
+      }
+      // Discord evaluation order: @everyone → member role overwrites → member overwrite.
+      for (const o of ow) {
+        if (o.type === 0 && String(o.id) === String(guildId)) applyOverwrite(o)
+      }
+      for (const rid of memberRoles) {
+        for (const o of ow) {
+          if (o.type === 0 && String(o.id) === rid) applyOverwrite(o)
+        }
+      }
+      for (const o of ow) {
+        if (o.type === 1 && String(o.id) === botId) applyOverwrite(o)
+      }
+    } else {
+      perms = ALL_PERMS
     }
-    const missing: string[] = []
-    if (!(perms & 1024n)) missing.push('View Channel')
-    if (!(perms & 2048n)) missing.push('Send Messages')
-    if (!(perms & 16384n)) missing.push('Embed Links')
-    return missing.length ? { ok: false, missing: missing.join(', ') } : { ok: true }
-  } catch (e) {
-    return { ok: false, missing: `permission lookup failed (${e instanceof Error ? e.message.slice(0, 120) : 'unknown'})` }
+
+    const required = (opts?.required ?? ['VIEW_CHANNEL', 'SEND_MESSAGES', 'EMBED_LINKS']) as (keyof typeof DISCORD_PERM)[]
+    const effectiveRequired = THREAD_TYPES.has(chan.type) && !required.includes('SEND_MESSAGES_IN_THREADS')
+      ? [...required, 'SEND_MESSAGES_IN_THREADS' as const]
+      : required
+    const missingNames = effectiveRequired.filter((k) => !(perms & DISCORD_PERM[k])).map((k) => PERM_NAME[k] || k)
+
+    return {
+      ok: missingNames.length === 0,
+      stage: missingNames.length === 0 ? 'ok' : 'api_error',
+      guild_id: guildId,
+      channel_id: channelId,
+      bot_user_id: botId,
+      channel_type: chan.type,
+      channel_name: chan.name,
+      effective_permissions: '0x' + perms.toString(16),
+      missing_permissions: missingNames,
+      message: missingNames.length
+        ? `Bot lacks permission in channel ${channelId}: missing ${missingNames.join(', ')}`
+        : undefined,
+    }
+  } catch (e: any) {
+    const info = discordErrorInfo(e)
+    return fail('api_error', `Channel access check failed: ${discordErrorText(info)}`, info)
+  }
+}
+
+// Backwards-compatible wrapper returning { ok, missing } for embed posting.
+export const botChannelPermissions = async (env: Env, guildId: string, channelId: string, chan: any) => {
+  const report = await inspectChannelAccess(env, guildId, channelId, chan)
+  return {
+    ok: report.ok,
+    missing: report.missing_permissions?.join(', ') || report.message || 'permission check failed',
+    report,
   }
 }
 

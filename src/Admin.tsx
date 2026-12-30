@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminDiscordTest, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction, adminLicenseCatalog, mapAdminProduct,
   type Product,
 } from './data/store'
@@ -20,6 +20,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [coupons, setCoupons] = useState<any[]>([])
   const [grants, setGrants] = useState<any[]>([])
   const [botStatus, setBotStatus] = useState<any>(null)
+  const [discordTest, setDiscordTest] = useState<any>(null)
+  const [discordTesting, setDiscordTesting] = useState(false)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'ended' | 'revoked'>('all')
   const [productFilter, setProductFilter] = useState<'all' | 'active' | 'hidden'>('all')
@@ -681,13 +683,50 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
                 <input type="checkbox" name="auto_create_ticket" defaultChecked={settings.auto_create_ticket === '1' || settings.auto_create_ticket === 'true'} className="w-4 h-4" />
                 <span className="text-sm">Auto-create ticket on approval</span>
               </label>
-              <div className="md:col-span-2">
-                <button type="button" className="btn btn-outline py-2 px-4 text-sm" onClick={async () => {
-                  try {
-                    const res = await adminPostLicensePanel()
-                    setMsg(res?.success ? `License Center panel posted/updated in channel ${res.channel_id || ''}` : 'Failed: ' + (res?.error || 'unknown'))
-                  } catch (e: any) { setMsg('Failed: ' + e.message) }
-                }}>Post / update License Center panel</button>
+              <div className="md:col-span-2 space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn btn-outline py-2 px-4 text-sm" onClick={async () => {
+                    try {
+                      const res = await adminPostLicensePanel()
+                      setMsg(res?.success ? `License Center panel posted/updated in channel ${res.channel_id || ''}` : 'Failed: ' + (res?.error || 'unknown'))
+                    } catch (e: any) { setMsg('Failed: ' + e.message) }
+                  }}>Post / update License Center panel</button>
+                  <button type="button" className="btn btn-outline py-2 px-4 text-sm" disabled={discordTesting} onClick={async () => {
+                    setDiscordTesting(true); setDiscordTest(null)
+                    try {
+                      const channelId = (document.querySelector('input[name="license_center_channel_id"]') as HTMLInputElement)?.value || undefined
+                      setDiscordTest(await adminDiscordTest(channelId, false))
+                    } catch (e: any) { setDiscordTest({ ok: false, message: e.message }) }
+                    finally { setDiscordTesting(false) }
+                  }}>{discordTesting ? 'Testing…' : 'Verify Channel Permissions'}</button>
+                  <button type="button" className="btn btn-outline py-2 px-4 text-sm" disabled={discordTesting} onClick={async () => {
+                    setDiscordTesting(true); setDiscordTest(null)
+                    try {
+                      const channelId = (document.querySelector('input[name="license_center_channel_id"]') as HTMLInputElement)?.value || undefined
+                      setDiscordTest(await adminDiscordTest(channelId, true))
+                    } catch (e: any) { setDiscordTest({ ok: false, message: e.message }) }
+                    finally { setDiscordTesting(false) }
+                  }}>{discordTesting ? 'Testing…' : 'Test Bot Access'}</button>
+                </div>
+                {discordTest && (
+                  <div className={`panel p-3 text-sm ${discordTest.ok ? 'border-green-500/40' : 'border-red-500/40'}`}>
+                    <p className={`font-semibold ${discordTest.ok ? 'text-green-400' : 'text-red-400'}`}>
+                      {discordTest.ok ? '✓ PASS' : '✗ FAIL'} — {discordTest.stage === 'ok' ? 'bot can post in this channel' : (discordTest.message || discordTest.error || 'access check failed')}
+                    </p>
+                    <div className="muted text-xs mt-1 space-y-0.5">
+                      {discordTest.channel_name && <p>Channel: #{discordTest.channel_name} (type {discordTest.channel_type}, id {discordTest.channel_id})</p>}
+                      {discordTest.bot_user_id && <p>Bot user: {discordTest.bot_user_id} · Guild: {discordTest.guild_id}</p>}
+                      {discordTest.effective_permissions && <p>Effective permissions: {discordTest.effective_permissions}</p>}
+                      {discordTest.missing_permissions?.length ? <p className="text-red-400">Missing: {discordTest.missing_permissions.join(', ')}</p> : null}
+                      {(discordTest.discord_code || discordTest.discord_status) && <p>Discord API: {discordTest.discord_status ? `HTTP ${discordTest.discord_status}` : ''}{discordTest.discord_code ? ` code ${discordTest.discord_code}` : ''}</p>}
+                      {discordTest.post_test && (
+                        <p className={discordTest.post_test.ok ? 'text-green-400' : 'text-red-400'}>
+                          Test post: {discordTest.post_test.ok ? `sent${discordTest.post_test.deleted ? ' + auto-deleted' : ''}` : `failed — ${discordTest.post_test.error || ''}`}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
               <label className="flex items-center gap-3 p-3 rounded-lg border border-[var(--border)]">
                 <input type="checkbox" name="auto_grant_role" defaultChecked={settings.auto_grant_role === '1' || settings.auto_grant_role === 'true'} className="w-4 h-4" />

@@ -173,6 +173,8 @@ export const adminRetryRevoke = (id: string) =>
 export const adminLicenseCatalog = () => adminApi('license_catalog')
 export const adminPostLicensePanel = () =>
   adminApi('license_panel', { method: 'POST', body: '{}' })
+export const adminDiscordTest = (channelId?: string, postTest = false) =>
+  adminApi('discord_test', { method: 'POST', body: JSON.stringify({ channel_id: channelId || undefined, post_test: postTest }) })
 export const adminSettings = () => adminApi('settings')
 export const adminSaveSettings = (settings: any) =>
   adminApi('settings', { method: 'POST', body: JSON.stringify({ settings }) })
