@@ -15,6 +15,7 @@ import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
 import { onRequestGet as releaseGet } from '../functions/api/release'
 import { onRequestGet as ogImageGet, injectOgMeta } from '../functions/api/og-meta'
 import { onRequestGet as avatarGet } from '../functions/api/avatar'
+import { onRequestGet as programGet } from '../functions/api/program'
 
 interface Env {
   DB: D1Database
@@ -182,6 +183,13 @@ const routeRequest = async (request: Request, env: Env, _ctx: ExecutionContext):
       // /api/avatar — admin-uploaded website profile picture (R2)
       if (path === '/api/avatar') {
         if (method === 'GET') return avatarGet({ env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/program/:product — Executor/Spoofer binaries for launcher updates (R2)
+      const programMatch = path.match(/^\/api\/program\/(executor|spoofer)(\.exe)?$/)
+      if (programMatch) {
+        if (method === 'GET') return programGet({ params: { product: programMatch[1] }, env } as any)
         return methodNotAllowed()
       }
 
