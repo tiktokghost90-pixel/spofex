@@ -501,20 +501,22 @@ export const LOOKUP_COMMAND = {
   ],
 }
 
-// /setupdate — publish a LAUNCHER release immediately (admin only). Sends
-// the typed values to the secure signed-release backend which validates,
-// signs, and publishes in one step. Executor/spoofer updates are separate.
+// /setupdate — publish a LAUNCHER release immediately (admin only), then
+// post the update announcement to the configured release channel. Sends the
+// typed values to the secure signed-release backend which validates, signs,
+// and publishes in one step. retry_announcement resends a failed Discord
+// announcement without republishing. Executor/spoofer updates are separate.
 export const SETUPDATE_COMMAND = {
   type: 1,
   name: 'setupdate',
-  description: 'Publish a launcher update to all users (admin only)',
+  description: 'Publish a launcher update + Discord announcement (admin only)',
   options: [
-    { type: 3, name: 'version', description: 'Version number, e.g. 1.2.0', required: true },
-    { type: 3, name: 'url', description: 'HTTPS download URL', required: true },
-    { type: 3, name: 'sha256', description: 'SHA-256 hex of the file (Get-FileHash)', required: true },
-    { type: 3, name: 'notes', description: 'Release notes (required)', required: true },
+    { type: 3, name: 'version', description: 'Version number, e.g. 1.2.0', required: false },
+    { type: 3, name: 'url', description: 'HTTPS download URL', required: false },
+    { type: 3, name: 'sha256', description: 'SHA-256 hex of the file (Get-FileHash)', required: false },
     { type: 3, name: 'filename', description: 'Release/executable name, e.g. SpoFexSetup-1.2.0.exe', required: false },
     { type: 5, name: 'required', description: 'Force update before launcher use', required: false },
+    { type: 5, name: 'retry_announcement', description: 'Resend the Discord announcement for the last published release (does NOT republish)', required: false },
   ],
 }
 

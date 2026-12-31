@@ -101,6 +101,17 @@ function applyRun(sql: string, args: any[]) {
     if (i >= 0) db.rate_limits[i] = row; else db.rate_limits.push(row)
     return { meta: { changes: 1 } }
   }
+  if (s.startsWith('INSERT OR REPLACE INTO settings')) {
+    const i = db.settings.findIndex(x => x.key === args[0])
+    const row = { key: args[0], value: args[1] }
+    if (i >= 0) db.settings[i] = row; else db.settings.push(row)
+    return { meta: { changes: 1 } }
+  }
+  if (s.startsWith('DELETE FROM settings WHERE key = ?')) {
+    const i = db.settings.findIndex(x => x.key === args[0])
+    if (i >= 0) db.settings.splice(i, 1)
+    return { meta: { changes: 1 } }
+  }
   if (s.startsWith('INSERT INTO orders')) {
     db.orders.push({ id: args[0], status: 'pending', rowid: db.orders.length + 1, ...Object.fromEntries([]) })
     return { meta: { changes: 1 } }
@@ -138,14 +149,18 @@ const env: any = {
 }
 
 const discordPosts: { url: string; body: any }[] = []
+let failChannelPosts = false
 globalThis.fetch = (async (input: any, init?: any) => {
   const url = String(input)
   if (url.startsWith('https://api.test/')) {
     backendCalls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
-    return { ok: true, status: 201, json: async () => ({ ok: true, release: { kind: 'launcher', version: '9.9.9', signed: true } }), text: async () => '{}' }
+    return { ok: true, status: 201, json: async () => ({ ok: true, release: { kind: 'launcher', version: '9.9.9', publishedAt: '2026-12-31T20:00:00.000Z', signed: true } }), text: async () => '{}' }
   }
   if (url.startsWith('https://discord.com/')) {
     discordPosts.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
+    if (failChannelPosts && init?.method === 'POST' && /\/channels\/[^/]+\/messages$/.test(url)) {
+      return { ok: false, status: 500, statusText: 'Internal Server Error', json: async () => ({ message: 'boom' }), text: async () => '{"message":"boom"}' }
+    }
     return { ok: true, status: 200, json: async () => ({ id: 'm1', roles: ['ROLE_ADMIN'] }), text: async () => '{}' }
   }
   throw new Error(`unexpected fetch: ${url}`)
@@ -154,6 +169,8 @@ globalThis.fetch = (async (input: any, init?: any) => {
 beforeEach(() => {
   for (const k of Object.keys(db) as (keyof typeof db)[]) db[k] = []
   discordPosts.length = 0
+  failChannelPosts = false
+  backendCalls.length = 0
 })
 
 // ---------- 1. Security headers ----------
@@ -187,40 +204,20 @@ const bytesToHex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map(b => b.toS
 
 const seedDiscordSettings = () => {
   db.settings.push({ key: 'discord_admin_role_id', value: 'ROLE_ADMIN' })
+  db.settings.push({ key: 'release_channel_id', value: 'REL_CHAN' })
 }
 
 const backendCalls: { url: string; body: any }[] = []
 
-test('/setupdate publishes launcher release to backend, no legacy manifest', async () => {
-  seedDiscordSettings()
-  env.API_BASE = 'https://api.test'
-  env.BOT_API_KEY = 'bot-key'
-  const { publicKey, privateKey } = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as any
-  const pubHex = bytesToHex(await crypto.subtle.exportKey('raw', publicKey))
-  env.DISCORD_PUBLIC_KEY = pubHex
-  env.DISCORD_APPLICATION_ID = 'APP1'
-
-  const interaction = {
-    type: 2,
-    token: 'tok1',
-    guild_id: 'G1',
-    channel_id: 'C1',
-    member: { user: { id: 'U1', username: 'admin' }, roles: ['ROLE_ADMIN'] },
-    data: { name: 'setupdate', options: [
-      { name: 'version', value: '9.9.9' },
-      { name: 'filename', value: 'SpoFex.exe' },
-      { name: 'url', value: 'https://example.com/x.exe' },
-      { name: 'sha256', value: 'a'.repeat(64) },
-      { name: 'notes', value: 'test release' },
-      { name: 'required', value: true },
-    ] },
-  }
+const signInteraction = async (interaction: any, keys: any) => {
   const raw = JSON.stringify(interaction)
   const ts = String(Date.now())
-  const sigBuf = await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(ts + raw))
-  const sig = bytesToHex(sigBuf)
+  const sig = bytesToHex(await crypto.subtle.sign('Ed25519', keys.privateKey, new TextEncoder().encode(ts + raw)))
+  return { raw, ts, sig }
+}
 
-  const res = await interactionsPost({
+const postInteraction = (raw: string, ts: string, sig: string) =>
+  interactionsPost({
     request: new Request('https://spofex.shop/api/discord/interactions', {
       method: 'POST',
       headers: { 'x-signature-ed25519': sig, 'x-signature-timestamp': ts, 'content-type': 'application/json' },
@@ -228,70 +225,137 @@ test('/setupdate publishes launcher release to backend, no legacy manifest', asy
     }),
     env, ctx: { waitUntil: (p: Promise<any>) => p } as any,
   })
+
+const setupDiscordEnv = async () => {
+  seedDiscordSettings()
+  env.API_BASE = 'https://api.test'
+  env.BOT_API_KEY = 'bot-key'
+  const keys = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as any
+  env.DISCORD_PUBLIC_KEY = bytesToHex(await crypto.subtle.exportKey('raw', keys.publicKey))
+  env.DISCORD_APPLICATION_ID = 'APP1'
+  return keys
+}
+
+const setupdateInteraction = (options: any[], token = 'tok1') => ({
+  type: 2, token, guild_id: 'G1', channel_id: 'C1',
+  member: { user: { id: 'U1', username: 'admin' }, roles: ['ROLE_ADMIN'] },
+  data: { name: 'setupdate', options },
+})
+
+const VALID_OPTIONS = [
+  { name: 'version', value: '9.9.9' },
+  { name: 'filename', value: 'SpoFex.exe' },
+  { name: 'url', value: 'https://example.com/x.exe' },
+  { name: 'sha256', value: 'a'.repeat(64) },
+  { name: 'required', value: true },
+]
+
+test('/setupdate publishes launcher release and posts Discord announcement', async () => {
+  const keys = await setupDiscordEnv()
+  const { raw, ts, sig } = await signInteraction(setupdateInteraction(VALID_OPTIONS), keys)
+  const res = await postInteraction(raw, ts, sig)
   assert.equal(res.status, 200)
   await new Promise(r => setTimeout(r, 80))
 
-  // Backend publish endpoint called once with the typed values
+  // Backend publish called once — no notes field anymore
   assert.equal(backendCalls.length, 1)
   assert.equal(backendCalls[0].url, 'https://api.test/api/v1/bot/releases/publish')
   assert.deepEqual(backendCalls[0].body, {
     version: '9.9.9', url: 'https://example.com/x.exe',
-    sha256: 'a'.repeat(64), notes: 'test release',
-    filename: 'SpoFex.exe', mandatory: true,
+    sha256: 'a'.repeat(64), filename: 'SpoFex.exe', mandatory: true,
   })
-  // No legacy manifest write, no Discord release card
+  assert.equal(backendCalls[0].body.notes, undefined)
+  // No legacy manifest write
   assert.equal(db.settings.find(s => s.key === 'launcher_release'), undefined)
-  const releaseCard = discordPosts.find(p => p.url.includes('/channels/') && p.url.includes('/messages')
-    && JSON.stringify(p.body || {}).includes('NEW RELEASE'))
-  assert.equal(releaseCard, undefined)
-  // Ephemeral followup confirms publish
+
+  // Announcement posted to the configured release channel
+  const ann = discordPosts.find(p => p.url === 'https://discord.com/api/v10/channels/REL_CHAN/messages')
+  assert.ok(ann, 'expected announcement POST to release channel')
+  const embed = ann.body.embeds[0]
+  assert.equal(embed.title, '🚀 SpoFex Launcher Update')
+  assert.ok(embed.description.includes('https://example.com/x.exe'))
+  const fields = Object.fromEntries(embed.fields.map((f: any) => [f.name, f.value]))
+  assert.equal(fields['Version'], '`9.9.9`')
+  assert.equal(fields['Update Type'], '⚠️ Mandatory')
+  assert.ok(fields['SHA-256'].includes('a'.repeat(64)))
+  assert.ok(fields['Published'].startsWith('<t:'))
+  assert.equal(ann.body.components[0].components[0].url, 'https://example.com/x.exe')
+  assert.equal(ann.body.allowed_mentions.parse.length, 0)
+  // No pending announcement left behind
+  assert.equal(db.settings.find(s => s.key === 'pending_release_announce'), undefined)
+
   const followup = discordPosts.find(p => p.url.includes('/webhooks/'))
   assert.ok(followup, 'expected an ephemeral followup edit')
   assert.ok(JSON.stringify(followup.body).includes('published'))
 })
 
+test('/setupdate announcement failure queues pending; retry resends without republish', async () => {
+  const keys = await setupDiscordEnv()
+  failChannelPosts = true
+
+  const { raw, ts, sig } = await signInteraction(setupdateInteraction(VALID_OPTIONS, 'tokA'), keys)
+  await postInteraction(raw, ts, sig)
+  await new Promise(r => setTimeout(r, 80))
+
+  // Published once, announcement failed → pending payload stored
+  assert.equal(backendCalls.length, 1)
+  const pending = db.settings.find(s => s.key === 'pending_release_announce')
+  assert.ok(pending, 'expected pending_release_announce to be stored')
+  assert.equal(JSON.parse(pending.value).version, '9.9.9')
+  const followup = discordPosts.filter(p => p.url.includes('/webhooks/')).pop()
+  assert.ok(JSON.stringify(followup?.body).includes('announcement failed'))
+
+  // Retry with retry_announcement — NO backend call, announcement reposted
+  failChannelPosts = false
+  discordPosts.length = 0
+  const retry = await signInteraction(setupdateInteraction([{ name: 'retry_announcement', value: true }], 'tokB'), keys)
+  await postInteraction(retry.raw, retry.ts, retry.sig)
+  await new Promise(r => setTimeout(r, 80))
+
+  assert.equal(backendCalls.length, 1, 'retry must NOT republish to backend')
+  const ann = discordPosts.find(p => p.url === 'https://discord.com/api/v10/channels/REL_CHAN/messages')
+  assert.ok(ann, 'expected announcement POST on retry')
+  assert.equal(db.settings.find(s => s.key === 'pending_release_announce'), undefined, 'pending cleared after successful retry')
+})
+
+test('/setupdate retry with nothing pending reports clearly', async () => {
+  const keys = await setupDiscordEnv()
+  const { raw, ts, sig } = await signInteraction(
+    setupdateInteraction([{ name: 'retry_announcement', value: true }], 'tokC'), keys)
+  await postInteraction(raw, ts, sig)
+  await new Promise(r => setTimeout(r, 80))
+  assert.equal(backendCalls.length, 0)
+  const followup = discordPosts.filter(p => p.url.includes('/webhooks/')).pop()
+  assert.ok(JSON.stringify(followup?.body).includes('No failed announcement'))
+})
+
 test('/setupdate rejects invalid input before calling backend', async () => {
-  seedDiscordSettings()
-  env.API_BASE = 'https://api.test'
-  env.BOT_API_KEY = 'bot-key'
-  backendCalls.length = 0
-  const { publicKey, privateKey } = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as any
-  env.DISCORD_PUBLIC_KEY = bytesToHex(await crypto.subtle.exportKey('raw', publicKey))
-  env.DISCORD_APPLICATION_ID = 'APP1'
+  const keys = await setupDiscordEnv()
 
   const mk = async (options: any[]) => {
-    const interaction = {
-      type: 2, token: 'tok2', guild_id: 'G1', channel_id: 'C1',
-      member: { user: { id: 'U1', username: 'admin' }, roles: ['ROLE_ADMIN'] },
-      data: { name: 'setupdate', options },
-    }
-    const raw = JSON.stringify(interaction)
-    const ts = String(Date.now())
-    const sig = bytesToHex(await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(ts + raw)))
-    return interactionsPost({
-      request: new Request('https://spofex.shop/api/discord/interactions', {
-        method: 'POST',
-        headers: { 'x-signature-ed25519': sig, 'x-signature-timestamp': ts, 'content-type': 'application/json' },
-        body: raw,
-      }),
-      env, ctx: { waitUntil: (p: Promise<any>) => p } as any,
-    })
+    const { raw, ts, sig } = await signInteraction(setupdateInteraction(options, 'tok2'), keys)
+    await postInteraction(raw, ts, sig)
+    await new Promise(r => setTimeout(r, 50))
   }
 
   // bad sha256
   await mk([
     { name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' },
-    { name: 'sha256', value: 'xyz' }, { name: 'notes', value: 'n' },
+    { name: 'sha256', value: 'xyz' },
   ])
-  await new Promise(r => setTimeout(r, 50))
   assert.equal(backendCalls.length, 0)
 
-  // missing notes
+  // missing sha256 entirely (notes no longer exist — nothing else required)
   await mk([
     { name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' },
+  ])
+  assert.equal(backendCalls.length, 0)
+
+  // http (non-HTTPS) url
+  await mk([
+    { name: 'version', value: '1.0.0' }, { name: 'url', value: 'http://x.com/a.exe' },
     { name: 'sha256', value: 'a'.repeat(64) },
   ])
-  await new Promise(r => setTimeout(r, 50))
   assert.equal(backendCalls.length, 0)
 })
 
