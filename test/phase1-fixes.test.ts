@@ -247,89 +247,57 @@ const VALID_OPTIONS = [
   { name: 'filename', value: 'SpoFex.exe' },
   { name: 'url', value: 'https://example.com/x.exe' },
   { name: 'sha256', value: 'a'.repeat(64) },
-  { name: 'required', value: true },
 ]
 
-test('/setupdate publishes launcher release and posts Discord announcement', async () => {
+test('/setupdate posts announcement embed to release channel, no backend calls', async () => {
   const keys = await setupDiscordEnv()
   const { raw, ts, sig } = await signInteraction(setupdateInteraction(VALID_OPTIONS), keys)
   const res = await postInteraction(raw, ts, sig)
   assert.equal(res.status, 200)
   await new Promise(r => setTimeout(r, 80))
 
-  // Backend publish called once — no notes field anymore
-  assert.equal(backendCalls.length, 1)
-  assert.equal(backendCalls[0].url, 'https://api.test/api/v1/bot/releases/publish')
-  assert.deepEqual(backendCalls[0].body, {
-    version: '9.9.9', url: 'https://example.com/x.exe',
-    sha256: 'a'.repeat(64), filename: 'SpoFex.exe', mandatory: true,
-  })
-  assert.equal(backendCalls[0].body.notes, undefined)
-  // No legacy manifest write
+  // Announcement-only: zero backend calls, no release records, no manifest
+  assert.equal(backendCalls.length, 0)
   assert.equal(db.settings.find(s => s.key === 'launcher_release'), undefined)
+  assert.equal(db.settings.find(s => s.key === 'pending_release_announce'), undefined)
 
-  // Announcement posted to the configured release channel
+  // Embed posted to the configured release channel with a real message id
   const ann = discordPosts.find(p => p.url === 'https://discord.com/api/v10/channels/REL_CHAN/messages')
   assert.ok(ann, 'expected announcement POST to release channel')
   const embed = ann.body.embeds[0]
   assert.equal(embed.title, '🚀 SpoFex Launcher Update')
-  assert.ok(embed.description.includes('https://example.com/x.exe'))
+  assert.ok(embed.description.includes('[SpoFex.exe](https://example.com/x.exe)'))
   const fields = Object.fromEntries(embed.fields.map((f: any) => [f.name, f.value]))
   assert.equal(fields['Version'], '`9.9.9`')
-  assert.equal(fields['Update Type'], '⚠️ Mandatory')
+  assert.equal(fields['Filename'], '`SpoFex.exe`')
   assert.ok(fields['SHA-256'].includes('a'.repeat(64)))
   assert.ok(fields['Published'].startsWith('<t:'))
-  assert.equal(ann.body.components[0].components[0].url, 'https://example.com/x.exe')
+  const btn = ann.body.components[0].components[0]
+  assert.equal(btn.style, 5)
+  assert.equal(btn.url, 'https://example.com/x.exe')
   assert.equal(ann.body.allowed_mentions.parse.length, 0)
-  // No pending announcement left behind
-  assert.equal(db.settings.find(s => s.key === 'pending_release_announce'), undefined)
+  // No mandatory/required/update-type fields anywhere
+  assert.ok(!embed.fields.some((f: any) => /mandatory|update type/i.test(f.name)))
 
-  const followup = discordPosts.find(p => p.url.includes('/webhooks/'))
-  assert.ok(followup, 'expected an ephemeral followup edit')
-  assert.ok(JSON.stringify(followup.body).includes('published'))
+  const followup = discordPosts.filter(p => p.url.includes('/webhooks/')).pop()
+  assert.ok(JSON.stringify(followup?.body).includes('announced'))
 })
 
-test('/setupdate announcement failure queues pending; retry resends without republish', async () => {
+test('/setupdate reports real Discord error on failure — never false success', async () => {
   const keys = await setupDiscordEnv()
   failChannelPosts = true
-
-  const { raw, ts, sig } = await signInteraction(setupdateInteraction(VALID_OPTIONS, 'tokA'), keys)
+  const { raw, ts, sig } = await signInteraction(setupdateInteraction(VALID_OPTIONS, 'tokF'), keys)
   await postInteraction(raw, ts, sig)
   await new Promise(r => setTimeout(r, 80))
 
-  // Published once, announcement failed → pending payload stored
-  assert.equal(backendCalls.length, 1)
-  const pending = db.settings.find(s => s.key === 'pending_release_announce')
-  assert.ok(pending, 'expected pending_release_announce to be stored')
-  assert.equal(JSON.parse(pending.value).version, '9.9.9')
   const followup = discordPosts.filter(p => p.url.includes('/webhooks/')).pop()
-  assert.ok(JSON.stringify(followup?.body).includes('announcement failed'))
-
-  // Retry with retry_announcement — NO backend call, announcement reposted
-  failChannelPosts = false
-  discordPosts.length = 0
-  const retry = await signInteraction(setupdateInteraction([{ name: 'retry_announcement', value: true }], 'tokB'), keys)
-  await postInteraction(retry.raw, retry.ts, retry.sig)
-  await new Promise(r => setTimeout(r, 80))
-
-  assert.equal(backendCalls.length, 1, 'retry must NOT republish to backend')
-  const ann = discordPosts.find(p => p.url === 'https://discord.com/api/v10/channels/REL_CHAN/messages')
-  assert.ok(ann, 'expected announcement POST on retry')
-  assert.equal(db.settings.find(s => s.key === 'pending_release_announce'), undefined, 'pending cleared after successful retry')
+  const text = JSON.stringify(followup?.body || {})
+  assert.ok(text.includes('Announcement failed'), 'expected failure reply')
+  assert.ok(text.includes('Discord API 500'), 'expected the real Discord error')
+  assert.ok(!text.includes('announced — v'), 'must not report success')
 })
 
-test('/setupdate retry with nothing pending reports clearly', async () => {
-  const keys = await setupDiscordEnv()
-  const { raw, ts, sig } = await signInteraction(
-    setupdateInteraction([{ name: 'retry_announcement', value: true }], 'tokC'), keys)
-  await postInteraction(raw, ts, sig)
-  await new Promise(r => setTimeout(r, 80))
-  assert.equal(backendCalls.length, 0)
-  const followup = discordPosts.filter(p => p.url.includes('/webhooks/')).pop()
-  assert.ok(JSON.stringify(followup?.body).includes('No failed announcement'))
-})
-
-test('/setupdate rejects invalid input before calling backend', async () => {
+test('/setupdate rejects invalid input before posting to Discord', async () => {
   const keys = await setupDiscordEnv()
 
   const mk = async (options: any[]) => {
@@ -337,25 +305,13 @@ test('/setupdate rejects invalid input before calling backend', async () => {
     await postInteraction(raw, ts, sig)
     await new Promise(r => setTimeout(r, 50))
   }
+  const channelPosts = () => discordPosts.filter(p => /\/channels\/[^/]+\/messages$/.test(p.url))
 
-  // bad sha256
-  await mk([
-    { name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' },
-    { name: 'sha256', value: 'xyz' },
-  ])
-  assert.equal(backendCalls.length, 0)
-
-  // missing sha256 entirely (notes no longer exist — nothing else required)
-  await mk([
-    { name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' },
-  ])
-  assert.equal(backendCalls.length, 0)
-
-  // http (non-HTTPS) url
-  await mk([
-    { name: 'version', value: '1.0.0' }, { name: 'url', value: 'http://x.com/a.exe' },
-    { name: 'sha256', value: 'a'.repeat(64) },
-  ])
+  await mk([{ name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' }, { name: 'sha256', value: 'xyz' }])
+  await mk([{ name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' }])
+  await mk([{ name: 'version', value: '1.0.0' }, { name: 'url', value: 'http://x.com/a.exe' }, { name: 'sha256', value: 'a'.repeat(64) }])
+  await mk([{ name: 'url', value: 'https://x.com/a.exe' }, { name: 'sha256', value: 'a'.repeat(64) }])
+  assert.equal(channelPosts().length, 0, 'no announcement may be posted for invalid input')
   assert.equal(backendCalls.length, 0)
 })
 

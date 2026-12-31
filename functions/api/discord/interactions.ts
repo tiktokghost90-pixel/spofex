@@ -4,7 +4,6 @@ import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGra
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard, timeLeftBreakdown } from './licensecard'
 import { listProductBackendSubs, revokeSelectedBackendSub } from '../license/revoke'
-import { botFetch } from '../license/client'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -1233,81 +1232,70 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean, 
 }
 
 // ---------- /setupdate release announcement ----------
-// After the backend publishes the signed launcher release, a polished embed
-// is posted to the configured release channel (settings.release_channel_id,
-// falling back to the orders channel — same chain the retired command used).
-// If the Discord post fails AFTER a successful publish, the announcement
-// payload is stored in settings.pending_release_announce so
-// /setupdate retry_announcement:true can resend it WITHOUT republishing.
+// /setupdate is ONLY a shortcut for posting the Launcher download
+// announcement to the configured release channel. It does NOT publish a
+// backend release, touch manifests, or modify any program — the embed is
+// sent straight to Discord and success is reported only after Discord
+// confirms the message was created.
 
-const PENDING_ANNOUNCE_KEY = 'pending_release_announce'
+const SETUPDATE_FALLBACK_CHANNEL = '1587468147647053925'
 
-interface ReleaseAnnouncement {
+interface SetUpdateAnnouncement {
   version: string
   filename: string
   url: string
   sha256: string
-  mandatory: boolean
-  publishedAt: string
 }
 
-const buildReleaseAnnouncement = (r: ReleaseAnnouncement) => {
-  const ts = Math.floor(new Date(r.publishedAt || Date.now()).getTime() / 1000)
-  const label = `Download ${r.filename || `SpoFex Launcher v${r.version}`}`.slice(0, 80)
+const buildSetUpdateAnnouncement = (r: SetUpdateAnnouncement) => {
+  const now = new Date()
+  const ts = Math.floor(now.getTime() / 1000)
+  const fileLabel = r.filename || `SpoFex-Launcher-${r.version}`
+  const btnLabel = `Download ${fileLabel}`.slice(0, 80)
   return {
     embeds: [{
       title: '🚀 SpoFex Launcher Update',
-      description: `A new version of the SpoFex Launcher is available.\n[${label}](${r.url})`,
+      description: `A new version of the SpoFex Launcher is available.\n**Download:** [${fileLabel}](${r.url})`,
       color: 0x8b5cf6,
       fields: [
         { name: 'Version', value: `\`${r.version}\``, inline: true },
-        { name: 'Update Type', value: r.mandatory ? '⚠️ Mandatory' : 'Optional', inline: true },
+        { name: 'Filename', value: `\`${fileLabel}\``, inline: true },
         { name: 'Published', value: `<t:${ts}:F>`, inline: true },
         { name: 'SHA-256', value: `\`\`\`\n${r.sha256}\n\`\`\``, inline: false },
       ],
       footer: { text: 'SpoFex Store • spofex.shop' },
-      timestamp: new Date(ts * 1000).toISOString(),
+      timestamp: now.toISOString(),
     }],
     components: [{
       type: 1,
-      components: [{ type: 2, style: 5, label, url: r.url }],
+      components: [{ type: 2, style: 5, label: btnLabel, url: r.url }],
     }],
     allowed_mentions: { parse: [] },
   }
 }
 
-const postReleaseAnnouncement = async (env: Env, r: ReleaseAnnouncement) => {
-  const channelId = ((await getSetting(env, 'release_channel_id')) || (await getDiscordSettings(env)).ordersChannelId || '').trim()
-  if (!channelId) return { ok: false as const, error: 'no release channel configured (release_channel_id / orders channel)' }
+// Posts the announcement and returns Discord's confirmation. The message id
+// is required — a response without one is treated as failure, never success.
+const postSetUpdateAnnouncement = async (env: Env, r: SetUpdateAnnouncement) => {
+  const channelId = ((await getSetting(env, 'release_channel_id')) || SETUPDATE_FALLBACK_CHANNEL).trim()
   try {
-    await discordFetch(env, `/channels/${channelId}/messages`, {
+    const msg: any = await discordFetch(env, `/channels/${channelId}/messages`, {
       method: 'POST',
-      body: JSON.stringify(buildReleaseAnnouncement(r)),
+      body: JSON.stringify(buildSetUpdateAnnouncement(r)),
     })
-    return { ok: true as const, channelId }
-  } catch (e) {
-    return { ok: false as const, error: String(e instanceof Error ? e.message : e).slice(0, 300) }
+    if (!msg?.id) {
+      return { ok: false as const, channelId, error: 'Discord accepted the request but returned no message ID' }
+    }
+    return { ok: true as const, channelId, messageId: String(msg.id) }
+  } catch (e: any) {
+    const status = e?.discordStatus ? ` (Discord ${e.discordStatus}${e.discordCode ? ` / ${e.discordCode}` : ''})` : ''
+    return { ok: false as const, channelId, error: `${e instanceof Error ? e.message : String(e)}${status}`.slice(0, 400) }
   }
 }
 
-const savePendingAnnouncement = (env: Env, r: ReleaseAnnouncement) =>
-  env.DB.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())')
-    .bind(PENDING_ANNOUNCE_KEY, JSON.stringify(r)).run()
-
-const clearPendingAnnouncement = (env: Env) =>
-  env.DB.prepare('DELETE FROM settings WHERE key = ?').bind(PENDING_ANNOUNCE_KEY).run()
-
-const loadPendingAnnouncement = async (env: Env): Promise<ReleaseAnnouncement | null> => {
-  const row: any = await env.DB.prepare('SELECT value FROM settings WHERE key = ?').bind(PENDING_ANNOUNCE_KEY).first()
-  try { return row?.value ? JSON.parse(row.value) : null } catch { return null }
-}
-
-// /setupdate — admin-only LAUNCHER release publisher. Takes the details
-// typed in the command and publishes immediately to the secure signed-
-// release backend (POST /api/v1/bot/releases/publish — server-side
-// validation + RSA signing), then posts the update announcement to the
-// configured release channel. retry_announcement:true resends a failed
-// announcement without republishing. Executor/spoofer untouched.
+// /setupdate — admin-only Launcher update ANNOUNCEMENT. Posts a clean embed
+// with the download link to the configured release channel. No backend
+// calls, no release records, no manifests. Executor/spoofer untouched.
 const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
   const app = whAppId(interaction, env)
   const token = interaction.token
@@ -1330,38 +1318,10 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
       const get = (n: string) => opts.find((o: any) => o.name === n)?.value
       const actorName = interaction.member?.user?.username || interaction.member?.user?.global_name || userId
 
-      // ---- Retry path: resend the stored announcement, never republish ----
-      if (get('retry_announcement')) {
-        const pending = await loadPendingAnnouncement(env)
-        if (!pending) {
-          await safeEditOriginal(env, app, token, '⚠️ No failed announcement to retry — nothing is pending.')
-          return
-        }
-        const ann = await postReleaseAnnouncement(env, pending)
-        if (!ann.ok) {
-          await postAudit(env, {
-            action: '/setupdate announcement retry failed', actor: actorName, actorId: userId,
-            result: `failed: ${ann.error}`, fields: { Version: pending.version, Target: 'launcher' },
-          })
-          await safeEditOriginal(env, app, token,
-            `❌ **Announcement retry failed** — ${ann.error}\nThe release stays published; the announcement is still queued. Fix the channel/bot access and retry again.`)
-          return
-        }
-        await clearPendingAnnouncement(env)
-        await postAudit(env, {
-          action: '/setupdate announcement resent', actor: actorName, actorId: userId,
-          result: 'ok', fields: { Version: pending.version, Target: 'launcher', Channel: `<#${ann.channelId}>` },
-        })
-        await safeEditOriginal(env, app, token,
-          `📢 **Announcement resent** for Launcher v${pending.version} → <#${ann.channelId}>`)
-        return
-      }
-
       const version = String(get('version') || '').trim()
       const filename = String(get('filename') || '').trim().replace(/[\r\n`]/g, '').slice(0, 200)
       const url = String(get('url') || '').trim()
       const sha256 = String(get('sha256') || '').trim().toLowerCase()
-      const required = !!get('required')
 
       if (!version) {
         await safeEditOriginal(env, app, token, '⚠️ `version` is required (e.g. `1.2.0`).')
@@ -1390,70 +1350,31 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
         return
       }
 
-      const res = await botFetch(env, '/bot/releases/publish', {
-        method: 'POST',
-        body: JSON.stringify({
-          version, url, sha256,
-          filename: filename || undefined,
-          mandatory: required,
-        }),
-      })
-
-      if (!res.ok) {
-        const detail = res.json?.error || res.raw || `HTTP ${res.status}`
-        await postAudit(env, {
-          action: '/setupdate publish failed', actor: actorName, actorId: userId,
-          result: `failed: ${String(detail).slice(0, 200)}`,
-          fields: { Version: version, Target: 'launcher' },
-        })
-        await safeEditOriginal(env, app, token,
-          `❌ **Release publish failed** — ${String(detail).slice(0, 300)}`)
-        return
-      }
-
-      const signed = res.json?.release?.signed
-      await postAudit(env, {
-        action: '/setupdate launcher release published', actor: actorName, actorId: userId,
-        result: 'ok',
-        fields: {
-          Version: version, Target: 'launcher',
-          Signed: signed ? 'yes' : 'no (signing key not configured)',
-          Mandatory: required ? 'yes' : 'no',
-        },
-      })
-
-      // ---- Discord announcement (release is already published) ----
-      const announcement: ReleaseAnnouncement = {
-        version,
-        filename,
-        url,
-        sha256,
-        mandatory: required,
-        publishedAt: res.json?.release?.publishedAt || new Date().toISOString(),
-      }
-      const ann = await postReleaseAnnouncement(env, announcement)
+      const ann = await postSetUpdateAnnouncement(env, { version, filename, url, sha256 })
 
       if (!ann.ok) {
-        await savePendingAnnouncement(env, announcement)
         await postAudit(env, {
           action: '/setupdate announcement failed', actor: actorName, actorId: userId,
-          result: `failed: ${ann.error}`, fields: { Version: version, Target: 'launcher' },
+          result: `failed: ${ann.error}`, fields: { Version: version, Channel: ann.channelId },
         })
         await safeEditOriginal(env, app, token,
-          `🚀 **Launcher v${version} published** ✅ — but the Discord announcement failed: ${ann.error}\n` +
-          `The release is live; the announcement is queued. Re-run \`/setupdate\` with **retry_announcement** enabled to resend it — the release will NOT be published twice.`)
+          `❌ **Announcement failed** — ${ann.error}\nChannel: \`${ann.channelId}\``)
         return
       }
 
-      await clearPendingAnnouncement(env)
+      // Audit: destination channel + Discord's returned message id
+      console.log(`/setupdate announcement sent: channel=${ann.channelId} message=${ann.messageId} version=${version} by=${actorName}`)
+      await postAudit(env, {
+        action: '/setupdate announcement sent', actor: actorName, actorId: userId,
+        result: 'ok',
+        fields: { Version: version, Channel: `<#${ann.channelId}>`, 'Message ID': ann.messageId },
+      })
       await safeEditOriginal(env, app, token,
-        `🚀 **Launcher update published — v${version}**\n` +
-        `📢 Announcement posted → <#${ann.channelId}>\n` +
-        `Signature: ${signed ? '✅ signed' : '⚠️ unsigned (backend signing key not configured)'}` +
-        (required ? '\n⚠️ Marked as **required** — users must update before continuing.' : ''))
+        `📢 **Launcher update announced — v${version}**\n` +
+        `Message posted to <#${ann.channelId}> ✅`)
     } catch (e) {
       console.error('/setupdate failed:', e)
-      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to publish release'}`)
+      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to post announcement'}`)
     }
   }
   if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
