@@ -432,9 +432,9 @@ function HomePage({ products, settings, loadError }: {
               transition={{ delay: 0.2 }}
             >
               <h1 className="text-5xl md:text-7xl font-bold leading-tight tracking-tight">
-                {settings.site_name || 'SpoFex'} Cheats
+                {settings.site_name || 'SpoFex'}
                 <br />
-                <span className="text-gradient">and Spoofer</span>
+                <span className="text-gradient">For making online games easier</span>
               </h1>
             </motion.div>
             <motion.p 
