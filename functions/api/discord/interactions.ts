@@ -1,5 +1,5 @@
 import type { Env } from '../../../types/env'
-import { discordFetch, getDiscordSettings, getSetting, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, postAudit } from './lib'
+import { discordFetch, getDiscordSettings, updateOrderStatus, createTicketForOrder, markOrderMessageVerified, markOrderMessageLicense, licensePendingButtons, getOrderItems, orderEmbed, postAudit } from './lib'
 import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGrantDisabled, assignSubscriptionRole, cancelPaidOrder, endProductAccess } from './grants'
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard, timeLeftBreakdown } from './licensecard'
@@ -1238,7 +1238,9 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean, 
 // sent straight to Discord and success is reported only after Discord
 // confirms the message was created.
 
-const SETUPDATE_FALLBACK_CHANNEL = '1587468147647053925'
+// Fixed announcement channel — set by the admin, not resolved from stored
+// settings/history.
+const SETUPDATE_CHANNEL = '1587468147647053925'
 
 interface SetUpdateAnnouncement {
   version: string
@@ -1277,7 +1279,7 @@ const buildSetUpdateAnnouncement = (r: SetUpdateAnnouncement) => {
 // Posts the announcement and returns Discord's confirmation. The message id
 // is required — a response without one is treated as failure, never success.
 const postSetUpdateAnnouncement = async (env: Env, r: SetUpdateAnnouncement) => {
-  const channelId = ((await getSetting(env, 'release_channel_id')) || SETUPDATE_FALLBACK_CHANNEL).trim()
+  const channelId = SETUPDATE_CHANNEL
   try {
     const msg: any = await discordFetch(env, `/channels/${channelId}/messages`, {
       method: 'POST',
