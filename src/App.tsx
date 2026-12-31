@@ -416,6 +416,16 @@ function HomePage({ products, settings, loadError }: {
       >
         <div className="grid md:grid-cols-2 gap-12 items-center">
           <div className="space-y-8">
+            {settings.avatar_url && (
+              <motion.img
+                initial={{ opacity: 0, scale: 0.9 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ delay: 0.15 }}
+                src={settings.avatar_url}
+                alt="Profile"
+                className="h-20 w-20 rounded-2xl border border-[var(--border)] object-cover"
+              />
+            )}
             <motion.div 
               initial={{ opacity: 0, x: -20 }}
               animate={{ opacity: 1, x: 0 }}
@@ -433,7 +443,7 @@ function HomePage({ products, settings, loadError }: {
               transition={{ delay: 0.3 }}
               className="muted text-xl max-w-lg leading-relaxed"
             >
-              Premium gaming cheats and spoofer software, delivered instantly with secure payments and 24/7 support.
+              {(settings.site_bio || '').trim() || 'Premium gaming cheats and spoofer software, delivered instantly with secure payments and 24/7 support.'}
             </motion.p>
             <motion.div 
               initial={{ opacity: 0, y: 20 }}

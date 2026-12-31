@@ -14,7 +14,9 @@ const PUBLIC_SETTINGS = [
   'usdt_icon_url',
   'other_payment_icon_url',
   'other_payment_label',
-  'require_server_member'
+  'require_server_member',
+  'site_bio',
+  'avatar_url'
 ]
 
 export async function onRequestGet({ env }: { env: Env }) {

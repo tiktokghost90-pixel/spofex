@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminDiscordTest, adminUploadOgImage, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminDiscordTest, adminUploadOgImage, adminUploadAvatar, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction, adminLicenseCatalog, mapAdminProduct,
   type Product,
 } from './data/store'
@@ -27,6 +27,9 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [ogPending, setOgPending] = useState<{ name: string; url: string; dataUrl: string } | null>(null)
   const [ogUploading, setOgUploading] = useState(false)
   const [ogImgVersion, setOgImgVersion] = useState(0)
+  const [avatarPending, setAvatarPending] = useState<{ name: string; url: string; dataUrl: string } | null>(null)
+  const [avatarUploading, setAvatarUploading] = useState(false)
+  const [avatarVersion, setAvatarVersion] = useState(0)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'ended' | 'revoked'>('all')
   const [productFilter, setProductFilter] = useState<'all' | 'active' | 'hidden'>('all')
@@ -109,6 +112,7 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       discord_audit_channel_id: formData.get('discord_audit_channel_id') as string,
       og_title: formData.get('og_title') as string,
       og_description: formData.get('og_description') as string,
+      site_bio: formData.get('site_bio') as string,
       require_server_member: formData.get('require_server_member') ? '1' : '0',
       auto_create_ticket: formData.get('auto_create_ticket') ? '1' : '0',
       auto_grant_role: formData.get('auto_grant_role') ? '1' : '0',
@@ -754,6 +758,74 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
               {registering ? 'Registering...' : 'Register /giveaccess to my server'}
             </button>
             <p className="muted text-xs">Registers the slash command directly to your server (appears instantly). Requires Server ID, DISCORD_APPLICATION_ID and DISCORD_BOT_TOKEN.</p>
+
+            <h3 className="text-lg font-bold pt-4 border-t border-[var(--border)]">Website Profile</h3>
+            <p className="muted text-xs">Your public bio and profile picture shown on the store homepage. Bio saves with <b>Save Settings</b>; the picture uploads immediately and can be replaced or removed at any time.</p>
+            <div>
+              <label className="block mb-2 text-sm font-medium">Website Bio</label>
+              <textarea
+                name="site_bio"
+                rows={4}
+                maxLength={1000}
+                defaultValue={settings.site_bio || ''}
+                className="field"
+                placeholder="A short description shown at the top of the store…"
+              />
+              <p className="text-xs muted mt-1">Shown on the homepage hero. Leave empty to use the default text.</p>
+            </div>
+            <div>
+              <label className="block mb-2 text-sm font-medium">Profile Picture</label>
+              <div className="flex items-start gap-3">
+                <img
+                  src={avatarPending ? avatarPending.url : (settings.avatar_url ? `${settings.avatar_url}?v=${avatarVersion}` : '')}
+                  alt="Profile picture"
+                  className="h-20 w-20 object-cover rounded-xl border border-[var(--border)] bg-black/40"
+                  style={{ display: avatarPending || settings.avatar_url ? '' : 'none' }}
+                />
+                <div className="space-y-2 flex-1">
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp"
+                    className="text-xs muted"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0]
+                      if (!f) { setAvatarPending(null); return }
+                      if (f.size > 5 * 1024 * 1024) { setMsg('Image too large — maximum 5 MB'); return }
+                      const reader = new FileReader()
+                      reader.onload = () => setAvatarPending({ name: f.name, url: String(reader.result), dataUrl: String(reader.result) })
+                      reader.readAsDataURL(f)
+                    }}
+                  />
+                  {avatarPending && (
+                    <p className="text-xs muted">Selected: {avatarPending.name} — click Upload to apply.</p>
+                  )}
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      className="btn btn-outline py-1.5 px-3 text-xs"
+                      disabled={avatarUploading || (!avatarPending && !settings.avatar_url)}
+                      onClick={async () => {
+                        setAvatarUploading(true)
+                        try {
+                          await adminUploadAvatar(avatarPending ? avatarPending.dataUrl : null)
+                          setAvatarPending(null)
+                          setAvatarVersion((v) => v + 1)
+                          setSettingsState({ ...settings, avatar_url: avatarPending ? '/api/avatar' : '' })
+                          setMsg('Profile picture updated!')
+                        } catch (e: any) { setMsg('Picture upload failed: ' + e.message) }
+                        finally { setAvatarUploading(false) }
+                      }}
+                    >
+                      {avatarUploading ? 'Uploading…' : avatarPending ? 'Upload Picture' : 'Remove Picture'}
+                    </button>
+                    {avatarPending && (
+                      <button type="button" className="btn btn-outline py-1.5 px-3 text-xs" onClick={() => setAvatarPending(null)}>Cancel</button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs muted mt-1">PNG, JPEG, GIF or WebP — max 5 MB. Shown on the homepage; goes live immediately after upload.</p>
+            </div>
 
             <h3 className="text-lg font-bold pt-4 border-t border-[var(--border)]">Discord Link Preview</h3>
             <p className="muted text-xs">Controls the title, description, and banner shown when your store URL is shared on Discord, Twitter/X, and other platforms. Title &amp; description save with <b>Save Settings</b>; the banner uploads immediately.</p>

@@ -16,6 +16,8 @@ export const DEFAULT_SETTINGS = {
   binance_icon_url: '',
   usdt_icon_url: '',
   other_payment_icon_url: '',
+  site_bio: '',
+  avatar_url: '',
 }
 
 const api = async (path: string, options?: RequestInit) => {
@@ -177,6 +179,8 @@ export const adminDiscordTest = (channelId?: string, postTest = false) =>
   adminApi('discord_test', { method: 'POST', body: JSON.stringify({ channel_id: channelId || undefined, post_test: postTest }) })
 export const adminUploadOgImage = (dataUrl: string | null) =>
   adminApi('og_image', { method: 'POST', body: JSON.stringify({ image: dataUrl }) })
+export const adminUploadAvatar = (dataUrl: string | null) =>
+  adminApi('avatar_image', { method: 'POST', body: JSON.stringify({ image: dataUrl }) })
 export const adminSettings = () => adminApi('settings')
 export const adminSaveSettings = (settings: any) =>
   adminApi('settings', { method: 'POST', body: JSON.stringify({ settings }) })

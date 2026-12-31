@@ -14,6 +14,7 @@ import { runGrantExpiry } from '../functions/api/discord/grants'
 import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
 import { onRequestGet as releaseGet } from '../functions/api/release'
 import { onRequestGet as ogImageGet, injectOgMeta } from '../functions/api/og-meta'
+import { onRequestGet as avatarGet } from '../functions/api/avatar'
 
 interface Env {
   DB: D1Database
@@ -175,6 +176,12 @@ const routeRequest = async (request: Request, env: Env, _ctx: ExecutionContext):
       // /api/og-image — admin-uploaded Discord link-preview banner (R2)
       if (path === '/api/og-image') {
         if (method === 'GET') return ogImageGet({ env } as any)
+        return methodNotAllowed()
+      }
+
+      // /api/avatar — admin-uploaded website profile picture (R2)
+      if (path === '/api/avatar') {
+        if (method === 'GET') return avatarGet({ env } as any)
         return methodNotAllowed()
       }
 
