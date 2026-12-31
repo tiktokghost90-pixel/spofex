@@ -4,7 +4,7 @@ import {
   adminProducts, adminProductAction, adminPlanPrice,
   adminAddPlan, adminTogglePlan, adminDeletePlan,
   adminGrants, adminRevokeGrant, adminToggleGrant, adminRegisterCommands,
-  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminDiscordTest, adminSettings, adminSaveSettings,
+  adminOrders, adminOrderStatus, adminOpenTicket, adminFulfillLicense, adminResendDM, adminRetryRevoke, adminPostLicensePanel, adminDiscordTest, adminUploadOgImage, adminSettings, adminSaveSettings,
   adminCoupons, adminCouponAction, adminLicenseCatalog, mapAdminProduct,
   type Product,
 } from './data/store'
@@ -22,6 +22,11 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
   const [botStatus, setBotStatus] = useState<any>(null)
   const [discordTest, setDiscordTest] = useState<any>(null)
   const [discordTesting, setDiscordTesting] = useState(false)
+  const [ogTitle, setOgTitle] = useState('')
+  const [ogDesc, setOgDesc] = useState('')
+  const [ogPending, setOgPending] = useState<{ name: string; url: string; dataUrl: string } | null>(null)
+  const [ogUploading, setOgUploading] = useState(false)
+  const [ogImgVersion, setOgImgVersion] = useState(0)
   const [orderFilter, setOrderFilter] = useState<'all' | 'today' | 'week'>('all')
   const [grantFilter, setGrantFilter] = useState<'all' | 'active' | 'inactive' | 'ended' | 'revoked'>('all')
   const [productFilter, setProductFilter] = useState<'all' | 'active' | 'hidden'>('all')
@@ -51,6 +56,11 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       }
     }
   }
+
+  useEffect(() => {
+    setOgTitle(settings.og_title || '')
+    setOgDesc(settings.og_description || '')
+  }, [settings])
 
   useEffect(() => {
     if (loggedIn) loadAll()
@@ -97,6 +107,8 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
       discord_subscription_role_id: formData.get('discord_subscription_role_id') as string,
       license_center_channel_id: formData.get('license_center_channel_id') as string,
       discord_audit_channel_id: formData.get('discord_audit_channel_id') as string,
+      og_title: formData.get('og_title') as string,
+      og_description: formData.get('og_description') as string,
       require_server_member: formData.get('require_server_member') ? '1' : '0',
       auto_create_ticket: formData.get('auto_create_ticket') ? '1' : '0',
       auto_grant_role: formData.get('auto_grant_role') ? '1' : '0',
@@ -742,6 +754,100 @@ export function Admin({ onChanged }: { onChanged: () => void }) {
               {registering ? 'Registering...' : 'Register /giveaccess to my server'}
             </button>
             <p className="muted text-xs">Registers the slash command directly to your server (appears instantly). Requires Server ID, DISCORD_APPLICATION_ID and DISCORD_BOT_TOKEN.</p>
+
+            <h3 className="text-lg font-bold pt-4 border-t border-[var(--border)]">Discord Link Preview</h3>
+            <p className="muted text-xs">Controls the title, description, and banner shown when your store URL is shared on Discord, Twitter/X, and other platforms. Title &amp; description save with <b>Save Settings</b>; the banner uploads immediately.</p>
+            <div className="grid md:grid-cols-2 gap-4">
+              <div>
+                <label className="block mb-2 text-sm font-medium">Preview Title</label>
+                <input name="og_title" className="field" maxLength={200} value={ogTitle} onChange={(e) => setOgTitle(e.target.value)} placeholder="SpoFex Store | Official Digital Store" />
+                <p className="text-xs muted mt-1">{ogTitle.length}/200 — leave empty to use the default.</p>
+              </div>
+              <div>
+                <label className="block mb-2 text-sm font-medium">Preview Banner Image</label>
+                <div className="flex items-start gap-3">
+                  <img
+                    src={ogPending ? ogPending.url : `${settings.og_image === '1' || settings.og_image === 'true' ? '/api/og-image' : '/og-banner.png'}?v=${ogImgVersion}`}
+                    alt="Link preview banner"
+                    className="h-20 w-36 object-cover rounded-lg border border-[var(--border)] bg-black/40"
+                  />
+                  <div className="space-y-2 flex-1">
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/gif,image/webp"
+                      className="text-xs muted"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0]
+                        if (!f) { setOgPending(null); return }
+                        if (f.size > 5 * 1024 * 1024) { setMsg('Image too large — maximum 5 MB'); return }
+                        const reader = new FileReader()
+                        reader.onload = () => setOgPending({ name: f.name, url: String(reader.result), dataUrl: String(reader.result) })
+                        reader.readAsDataURL(f)
+                      }}
+                    />
+                    {ogPending && (
+                      <p className="text-xs muted">Selected: {ogPending.name} — click Upload to apply.</p>
+                    )}
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-outline py-1.5 px-3 text-xs"
+                        disabled={ogUploading || (!ogPending && settings.og_image !== '1' && settings.og_image !== 'true')}
+                        onClick={async () => {
+                          setOgUploading(true)
+                          try {
+                            await adminUploadOgImage(ogPending ? ogPending.dataUrl : null)
+                            setOgPending(null)
+                            setOgImgVersion((v) => v + 1)
+                            setSettingsState({ ...settings, og_image: ogPending ? '1' : '0' })
+                            setMsg('Preview banner updated!')
+                          } catch (e: any) { setMsg('Banner upload failed: ' + e.message) }
+                          finally { setOgUploading(false) }
+                        }}
+                      >
+                        {ogUploading ? 'Uploading…' : ogPending ? 'Upload Banner' : 'Remove Custom Banner'}
+                      </button>
+                      {ogPending && (
+                        <button type="button" className="btn btn-outline py-1.5 px-3 text-xs" onClick={() => setOgPending(null)}>Cancel</button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <p className="text-xs muted mt-1">PNG, JPEG, GIF or WebP — max 5 MB. Recommended 1200×630. Removing restores the default banner.</p>
+              </div>
+              <div className="md:col-span-2">
+                <label className="block mb-2 text-sm font-medium">Preview Description / Bio</label>
+                <textarea name="og_description" rows={4} maxLength={1000} value={ogDesc} onChange={(e) => setOgDesc(e.target.value)} className="field" placeholder="SpoFex Store — official digital store for gift cards, game credits, and redeem codes." />
+                <p className="text-xs muted mt-1">{ogDesc.length}/1000 — Discord shows roughly the first ~200 characters. Leave empty to use the default.</p>
+              </div>
+            </div>
+
+            {/* Live Discord-style preview */}
+            <div className="panel p-4 max-w-xl">
+              <p className="text-xs muted mb-2 font-semibold uppercase tracking-wide">Live Preview — how the link looks on Discord</p>
+              <div className="rounded-lg border border-[#1e1f22] bg-[#313338] p-3">
+                <div className="flex gap-3">
+                  <img
+                    src={ogPending ? ogPending.url : `${settings.og_image === '1' || settings.og_image === 'true' ? '/api/og-image' : '/og-banner.png'}?v=${ogImgVersion}`}
+                    alt=""
+                    className="h-[68px] w-[120px] rounded object-cover bg-black/40 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-white font-semibold text-[15px] leading-tight truncate">
+                      {(ogTitle.trim() || settings.og_title || 'SpoFex Store | Official Digital Store')}
+                    </p>
+                    <p className="text-[#b5bac1] text-[13px] leading-snug line-clamp-2 mt-0.5">
+                      {(ogDesc.trim() || settings.og_description || 'SpoFex Store — official digital store for gift cards, game credits, and redeem codes.')}
+                    </p>
+                    <p className="text-[#949ba4] text-[11px] mt-1">spofex.shop</p>
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs muted mt-2">
+                Note: Discord caches link previews per URL. After saving, verify by pasting <code>https://spofex.shop/?v=2</code> into a Discord message box (the <code>?v=</code> param forces a fresh scrape). Bump the number each time you re-check.
+              </p>
+            </div>
+
             <button className="btn py-3 font-semibold">Save Settings</button>
           </form>
         )}

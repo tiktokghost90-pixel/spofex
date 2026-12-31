@@ -13,6 +13,7 @@ import { onRequestPost as discordUnlink } from '../functions/api/discord/unlink'
 import { runGrantExpiry } from '../functions/api/discord/grants'
 import { onRequestPost as checkMemberPost } from '../functions/api/check-member'
 import { onRequestGet as releaseGet } from '../functions/api/release'
+import { onRequestGet as ogImageGet, injectOgMeta } from '../functions/api/og-meta'
 
 interface Env {
   DB: D1Database
@@ -171,11 +172,31 @@ const routeRequest = async (request: Request, env: Env, _ctx: ExecutionContext):
         return methodNotAllowed()
       }
 
+      // /api/og-image — admin-uploaded Discord link-preview banner (R2)
+      if (path === '/api/og-image') {
+        if (method === 'GET') return ogImageGet({ env } as any)
+        return methodNotAllowed()
+      }
+
       return json404()
     }
 
-    // Static assets / SPA fallback
-    return env.ASSETS.fetch(request)
+    // Static assets / SPA fallback — inject admin-configured Open Graph
+    // metadata into HTML so Discord/Twitter previews stay current.
+    const res = await env.ASSETS.fetch(request)
+    const contentType = res.headers.get('content-type') || ''
+    if (method === 'GET' && contentType.includes('text/html')) {
+      const html = await res.text()
+      const injected = await injectOgMeta(html, env, url.origin)
+      if (injected !== html) {
+        const headers = new Headers(res.headers)
+        headers.delete('content-length')
+        headers.delete('etag')
+        return new Response(injected, { status: res.status, headers })
+      }
+      return new Response(html, { status: res.status, headers: res.headers })
+    }
+    return res
 }
 
 export default {

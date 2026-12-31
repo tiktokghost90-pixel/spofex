@@ -474,6 +474,53 @@ export async function handleAdminApi(request: Request, env: Env, action: string)
       return json({ success: true })
     }
 
+    // ---------- OG LINK PREVIEW IMAGE ----------
+    // POST { image: 'data:image/...;base64,...' | null } — validates magic
+    // bytes + size, stores in R2 (survives redeploys), sets og_image flag.
+    // The public URL is /api/og-image; removing restores the default banner.
+    if (action === 'og_image' && method === 'POST') {
+      const body: any = await request.json().catch(() => ({}))
+      const setFlag = (v: string) => env.DB.prepare(
+        'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, unixepoch())'
+      ).bind('og_image', v).run()
+
+      if (body?.image === null || body?.image === undefined || body?.remove === true) {
+        await env.PROOFS.delete('og/preview').catch(() => {})
+        await setFlag('0')
+        return json({ success: true, og_image_url: null })
+      }
+
+      const dataUrl = String(body.image || '')
+      const m = dataUrl.match(/^data:image\/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=\s]+)$/s)
+      if (!m) return json({ error: 'Invalid image — must be a PNG, JPEG, GIF, or WebP data URL' }, 400)
+      if (dataUrl.length > 7_000_000) return json({ error: 'Image too large — maximum ~5 MB' }, 400)
+
+      let bytes: Uint8Array
+      try {
+        const bin = atob(m[2].replace(/\s+/g, ''))
+        bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0))
+      } catch {
+        return json({ error: 'Image data could not be decoded' }, 400)
+      }
+      if (bytes.length > 5 * 1024 * 1024) return json({ error: 'Image too large — maximum 5 MB' }, 400)
+      if (bytes.length < 32) return json({ error: 'Image file is too small to be valid' }, 400)
+
+      // Magic-byte validation — declared MIME is not trusted.
+      const kind = m[1].toLowerCase()
+      const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+      const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+      const isGif = bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+      const isWebp = bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+        && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+      const ok = (kind === 'png' && isPng) || (kind.startsWith('jp') && isJpg) || (kind === 'gif' && isGif) || (kind === 'webp' && isWebp)
+      if (!ok) return json({ error: 'Image content does not match a supported format (PNG/JPEG/GIF/WebP)' }, 400)
+
+      const contentType = kind === 'png' ? 'image/png' : kind === 'gif' ? 'image/gif' : kind === 'webp' ? 'image/webp' : 'image/jpeg'
+      await env.PROOFS.put('og/preview', bytes, { httpMetadata: { contentType } })
+      await setFlag('1')
+      return json({ success: true, og_image_url: '/api/og-image' })
+    }
+
     // ---------- COUPONS ----------
     if (action === 'coupons' && method === 'GET') {
       const rows = await env.DB.prepare('SELECT * FROM coupons ORDER BY created_at DESC').all<any>()
