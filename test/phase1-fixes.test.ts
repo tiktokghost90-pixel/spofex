@@ -262,7 +262,7 @@ test('/setupdate posts announcement embed to release channel, no backend calls',
   assert.equal(db.settings.find(s => s.key === 'pending_release_announce'), undefined)
 
   // Embed posted to the configured release channel with a real message id
-  const ann = discordPosts.find(p => p.url === 'https://discord.com/api/v10/channels/1587468147647053925/messages')
+  const ann = discordPosts.find(p => p.url === 'https://discord.com/api/v10/channels/1587618169067929690/messages')
   assert.ok(ann, 'expected announcement POST to release channel')
   const embed = ann.body.embeds[0]
   assert.equal(embed.title, '🚀 SpoFex Launcher Update')

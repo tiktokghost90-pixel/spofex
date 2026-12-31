@@ -1240,7 +1240,7 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean, 
 
 // Fixed announcement channel — set by the admin, not resolved from stored
 // settings/history.
-const SETUPDATE_CHANNEL = '1587468147647053925'
+const SETUPDATE_CHANNEL = '1587618169067929690'
 
 interface SetUpdateAnnouncement {
   version: string
