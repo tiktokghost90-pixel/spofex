@@ -222,6 +222,8 @@ test('worker injects custom OG meta into HTML responses', async () => {
   assert.match(html, /og:description" content="Injected desc"/)
   // security headers still applied
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff')
+  // HTML must not be edge-cached — OG meta is dynamic
+  assert.equal(res.headers.get('cloudflare-cdn-cache-control'), 'no-store')
 })
 
 test('worker leaves HTML untouched when nothing configured', async () => {

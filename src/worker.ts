@@ -195,13 +195,14 @@ const routeRequest = async (request: Request, env: Env, _ctx: ExecutionContext):
     if (method === 'GET' && contentType.includes('text/html')) {
       const html = await res.text()
       const injected = await injectOgMeta(html, env, url.origin)
-      if (injected !== html) {
-        const headers = new Headers(res.headers)
-        headers.delete('content-length')
-        headers.delete('etag')
-        return new Response(injected, { status: res.status, headers })
-      }
-      return new Response(html, { status: res.status, headers: res.headers })
+      const headers = new Headers(res.headers)
+      headers.delete('content-length')
+      headers.delete('etag')
+      // HTML is dynamic (OG injection) — never let the CDN edge cache it.
+      // cloudflare-cdn-cache-control overrides edge TTL even under cache rules.
+      headers.set('cache-control', 'no-cache, must-revalidate')
+      headers.set('cloudflare-cdn-cache-control', 'no-store')
+      return new Response(injected, { status: res.status, headers })
     }
     return res
 }
