@@ -130,7 +130,7 @@ export const signedWebhookPost = async (env: Env, path: string, payload: any) =>
 }
 
 // ---------- Bot API (X-Api-Key) ----------
-const botFetch = async (env: Env, path: string, init?: RequestInit) => {
+export const botFetch = async (env: Env, path: string, init?: RequestInit) => {
   const { apiBase, botApiKey } = licenseConfig(env)
   if (!apiBase || !botApiKey) throw new Error('License backend not configured (API_BASE/BOT_API_KEY)')
   const res = await fetch(`${apiBase}${API}${path}`, {

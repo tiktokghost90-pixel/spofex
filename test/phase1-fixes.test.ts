@@ -140,6 +140,10 @@ const env: any = {
 const discordPosts: { url: string; body: any }[] = []
 globalThis.fetch = (async (input: any, init?: any) => {
   const url = String(input)
+  if (url.startsWith('https://api.test/')) {
+    backendCalls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
+    return { ok: true, status: 201, json: async () => ({ ok: true, release: { kind: 'launcher', version: '9.9.9', signed: true } }), text: async () => '{}' }
+  }
   if (url.startsWith('https://discord.com/')) {
     discordPosts.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
     return { ok: true, status: 200, json: async () => ({ id: 'm1', roles: ['ROLE_ADMIN'] }), text: async () => '{}' }
@@ -177,7 +181,7 @@ test('legacy /api/order is gone', async () => {
   assert.equal(res2.status, 404)
 })
 
-// ---------- 3. /setupdate retired ----------
+// ---------- 3. /setupdate publishes launcher release via backend ----------
 
 const bytesToHex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
 
@@ -185,8 +189,12 @@ const seedDiscordSettings = () => {
   db.settings.push({ key: 'discord_admin_role_id', value: 'ROLE_ADMIN' })
 }
 
-test('/setupdate no longer publishes — returns staged-release guidance', async () => {
+const backendCalls: { url: string; body: any }[] = []
+
+test('/setupdate publishes launcher release to backend, no legacy manifest', async () => {
   seedDiscordSettings()
+  env.API_BASE = 'https://api.test'
+  env.BOT_API_KEY = 'bot-key'
   const { publicKey, privateKey } = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as any
   const pubHex = bytesToHex(await crypto.subtle.exportKey('raw', publicKey))
   env.DISCORD_PUBLIC_KEY = pubHex
@@ -203,6 +211,8 @@ test('/setupdate no longer publishes — returns staged-release guidance', async
       { name: 'filename', value: 'SpoFex.exe' },
       { name: 'url', value: 'https://example.com/x.exe' },
       { name: 'sha256', value: 'a'.repeat(64) },
+      { name: 'notes', value: 'test release' },
+      { name: 'required', value: true },
     ] },
   }
   const raw = JSON.stringify(interaction)
@@ -219,19 +229,70 @@ test('/setupdate no longer publishes — returns staged-release guidance', async
     env, ctx: { waitUntil: (p: Promise<any>) => p } as any,
   })
   assert.equal(res.status, 200)
-  // Give the deferred work a tick to run
-  await new Promise(r => setTimeout(r, 50))
+  await new Promise(r => setTimeout(r, 80))
 
-  // No manifest write: launcher_release setting must NOT exist
+  // Backend publish endpoint called once with the typed values
+  assert.equal(backendCalls.length, 1)
+  assert.equal(backendCalls[0].url, 'https://api.test/api/v1/bot/releases/publish')
+  assert.deepEqual(backendCalls[0].body, {
+    version: '9.9.9', url: 'https://example.com/x.exe',
+    sha256: 'a'.repeat(64), notes: 'test release',
+    filename: 'SpoFex.exe', mandatory: true,
+  })
+  // No legacy manifest write, no Discord release card
   assert.equal(db.settings.find(s => s.key === 'launcher_release'), undefined)
-  // No Discord release card posted (PATCH/POST to /channels/.../messages with release content)
   const releaseCard = discordPosts.find(p => p.url.includes('/channels/') && p.url.includes('/messages')
     && JSON.stringify(p.body || {}).includes('NEW RELEASE'))
   assert.equal(releaseCard, undefined)
-  // The followup edit tells the admin about the staged workflow
+  // Ephemeral followup confirms publish
   const followup = discordPosts.find(p => p.url.includes('/webhooks/'))
   assert.ok(followup, 'expected an ephemeral followup edit')
-  assert.ok(JSON.stringify(followup.body).includes('staged release workflow'))
+  assert.ok(JSON.stringify(followup.body).includes('published'))
+})
+
+test('/setupdate rejects invalid input before calling backend', async () => {
+  seedDiscordSettings()
+  env.API_BASE = 'https://api.test'
+  env.BOT_API_KEY = 'bot-key'
+  backendCalls.length = 0
+  const { publicKey, privateKey } = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as any
+  env.DISCORD_PUBLIC_KEY = bytesToHex(await crypto.subtle.exportKey('raw', publicKey))
+  env.DISCORD_APPLICATION_ID = 'APP1'
+
+  const mk = async (options: any[]) => {
+    const interaction = {
+      type: 2, token: 'tok2', guild_id: 'G1', channel_id: 'C1',
+      member: { user: { id: 'U1', username: 'admin' }, roles: ['ROLE_ADMIN'] },
+      data: { name: 'setupdate', options },
+    }
+    const raw = JSON.stringify(interaction)
+    const ts = String(Date.now())
+    const sig = bytesToHex(await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(ts + raw)))
+    return interactionsPost({
+      request: new Request('https://spofex.shop/api/discord/interactions', {
+        method: 'POST',
+        headers: { 'x-signature-ed25519': sig, 'x-signature-timestamp': ts, 'content-type': 'application/json' },
+        body: raw,
+      }),
+      env, ctx: { waitUntil: (p: Promise<any>) => p } as any,
+    })
+  }
+
+  // bad sha256
+  await mk([
+    { name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' },
+    { name: 'sha256', value: 'xyz' }, { name: 'notes', value: 'n' },
+  ])
+  await new Promise(r => setTimeout(r, 50))
+  assert.equal(backendCalls.length, 0)
+
+  // missing notes
+  await mk([
+    { name: 'version', value: '1.0.0' }, { name: 'url', value: 'https://x.com/a.exe' },
+    { name: 'sha256', value: 'a'.repeat(64) },
+  ])
+  await new Promise(r => setTimeout(r, 50))
+  assert.equal(backendCalls.length, 0)
 })
 
 // ---------- 4. Proof upload hardening ----------

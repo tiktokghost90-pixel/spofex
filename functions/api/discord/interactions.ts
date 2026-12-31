@@ -4,6 +4,7 @@ import { grantAccess, acceptOrderWithGrant, revokeGrant, buildGrantsView, setGra
 import { fulfillOrder, retryDelivery, processGiveAccessLicense } from '../license/fulfill'
 import { buildLicenseCard, timeLeftBreakdown } from './licensecard'
 import { listProductBackendSubs, revokeSelectedBackendSub } from '../license/revoke'
+import { botFetch } from '../license/client'
 
 const hexToBytes = (hex: string) => {
   const bytes = new Uint8Array(hex.length / 2)
@@ -1231,12 +1232,11 @@ const handleMyLicense = async (env: Env, interaction: any, includeKey: boolean, 
   return deferred
 }
 
-// /setupdate — RETIRED. Direct manifest publishing is disabled: launcher
-// releases must go through the staged-release workflow on the license
-// backend (pending release -> admin review -> "Push Update for All Users").
-// The command stays registered so admins get a clear pointer instead of an
-// unknown-command error; it never writes the legacy manifest or posts a
-// release card.
+// /setupdate — admin-only LAUNCHER release publisher. Takes the details
+// typed in the command and publishes immediately to the secure signed-
+// release backend (POST /api/v1/bot/releases/publish — server-side
+// validation + RSA signing). No staged/pending step, no Admin Panel,
+// no legacy manifest. Executor/spoofer program releases are unaffected.
 const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContext) => {
   const app = whAppId(interaction, env)
   const token = interaction.token
@@ -1254,20 +1254,74 @@ const handleSetUpdate = async (env: Env, interaction: any, ctx?: ExecutionContex
         await safeEditOriginal(env, app, token, '⛔ You need the admin role to do that.')
         return
       }
+
+      const opts = interaction.data?.options || []
+      const get = (n: string) => opts.find((o: any) => o.name === n)?.value
+      const version = String(get('version') || '').trim()
+      const filename = String(get('filename') || '').trim().replace(/[\r\n`]/g, '').slice(0, 200)
+      const url = String(get('url') || '').trim()
+      const sha256 = String(get('sha256') || '').trim().toLowerCase()
+      const notes = String(get('notes') || '').trim().slice(0, 1500)
+      const required = !!opts.find((o: any) => o.name === 'required')?.value
+
+      if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$/.test(version)) {
+        await safeEditOriginal(env, app, token, '⚠️ Version must look like `1.2.0`.')
+        return
+      }
+      let parsed: URL | null = null
+      try { parsed = new URL(url) } catch { /* invalid */ }
+      if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password || url.length > 500) {
+        await safeEditOriginal(env, app, token, '⚠️ Download URL must be a valid HTTPS URL.')
+        return
+      }
+      if (!/^[a-f0-9]{64}$/.test(sha256)) {
+        await safeEditOriginal(env, app, token, '⚠️ sha256 must be the 64-char hex hash of the file (PowerShell: `Get-FileHash .\\file.exe -Algorithm SHA256`).')
+        return
+      }
+      if (!notes) {
+        await safeEditOriginal(env, app, token, '⚠️ Release notes are required.')
+        return
+      }
+
       const actorName = interaction.member?.user?.username || interaction.member?.user?.global_name || userId
+      const res = await botFetch(env, '/bot/releases/publish', {
+        method: 'POST',
+        body: JSON.stringify({
+          version, url, sha256, notes, filename: filename || undefined,
+          mandatory: required,
+        }),
+      })
+
+      if (!res.ok) {
+        const detail = res.json?.error || res.raw || `HTTP ${res.status}`
+        await postAudit(env, {
+          action: '/setupdate publish failed', actor: actorName, actorId: userId,
+          result: `failed: ${String(detail).slice(0, 200)}`,
+          fields: { Version: version, Target: 'launcher' },
+        })
+        await safeEditOriginal(env, app, token,
+          `❌ **Release publish failed** — ${String(detail).slice(0, 300)}`)
+        return
+      }
+
+      const signed = res.json?.release?.signed
       await postAudit(env, {
-        action: '/setupdate attempted — retired command',
-        actor: actorName, actorId: userId, result: 'ok',
+        action: '/setupdate launcher release published', actor: actorName, actorId: userId,
+        result: 'ok',
+        fields: {
+          Version: version, Target: 'launcher',
+          Signed: signed ? 'yes' : 'no (signing key not configured)',
+          Mandatory: required ? 'yes' : 'no',
+        },
       })
       await safeEditOriginal(env, app, token,
-        '⚠️ **Direct release publishing is disabled.**\n' +
-        'Launcher and program releases must go through the **staged release workflow**:\n' +
-        '1. Stage a pending release in the admin panel (artifact URL + SHA-256 + notes).\n' +
-        '2. Review it, then use **"Push Update for All Users"** to publish.\n' +
-        'Nothing is sent to customers until that explicit approval step.')
+        `🚀 **Launcher update published — v${version}**\n` +
+        `All launchers will see this release on their next update check.\n` +
+        `Signature: ${signed ? '✅ signed' : '⚠️ unsigned (backend signing key not configured)'}` +
+        (required ? '\n⚠️ Marked as **required** — users must update before continuing.' : ''))
     } catch (e) {
       console.error('/setupdate failed:', e)
-      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed'}`)
+      await safeEditOriginal(env, app, token, `⚠️ ${e instanceof Error ? e.message : 'Failed to publish release'}`)
     }
   }
   if (ctx?.waitUntil) ctx.waitUntil(work()); else await work()
